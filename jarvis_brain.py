@@ -517,13 +517,29 @@ class Brain:
                         and not isinstance(configured, OllamaClient) and not policy.use_cloud(run.task.intent)):
                     # Offline, privacy or Auto mode: this request stays on the local model.
                     self.llm = OllamaClient(self.cfg)
-                handled = self.workflows.handle(text, run)
+                import ultron_control
+                # Only the actual user turn may initiate computer control. Explicit
+                # requests outrank shortcuts; keep native verified workflows otherwise.
+                goal = ultron_control.explicit(text)
+                from ultron_session_input import run_literal
+                handled = run_literal(self, goal or ultron_wake.strip(text), run)
+                if handled is not None:
+                    self._pending_document = self._pending_github = self.workflows.pending = None
+                elif not goal:
+                    handled = self.workflows.handle(text, run)
+                if handled is None:
+                    goal = goal or ultron_control.instruction(text, self)
+                    if goal:
+                        self._pending_document = self._pending_github = self.workflows.pending = None
+                        handled = run.once("computer_control", lambda: ultron_control.execute(self, goal, run, on_token))
                 if handled is not None:
                     if not request.is_set():
                         self._remember_turn(text, handled)
                     on_token(handled)
-                    self._say(handled)
-                    run.finish(handled)
+                    if not request.is_set():
+                        self._say(handled)
+                    if run.task.status == "running":
+                        run.finish(handled)
                     on_done(handled)
                     return handled
                 reset_seq = self._reset_seq
@@ -720,7 +736,8 @@ class Brain:
                     ultron_policy.require("freefall")
                 except ultron_policy.Denied as denied:
                     return str(denied)
-                return launch(task, live=True, local_desktop=True)
+                from ultron_freefall import choose_planner
+                return launch(task, live=True, planner=choose_planner(self.cfg))
             
         if low in ("local model status", "qwen setup status", "model download status"):
             from pathlib import Path

@@ -9,9 +9,9 @@ from ultron_retrieval import DocumentIndex, read_web, search_web, search_news
 
 
 class Tools:
-    def __init__(self, actions, personal, query, emit, cancel, effects=None, workflows=None):
+    def __init__(self, actions, personal, query, emit, cancel, effects=None, workflows=None, desktop=None):
         self.actions, self.personal = actions, personal
-        self.workflows, self.query = workflows, query
+        self.workflows, self.query, self.desktop = workflows, query, desktop
         # Side effects already carried out for this request. A retry or a switch of
         # brain replays the stored result instead of acting a second time.
         self.effects = effects if effects is not None else {}
@@ -44,6 +44,20 @@ class Tools:
                 "email address the user gave; if they gave none, ask them for it instead of calling this. "
                 "After it succeeds, tell the user the draft is open and that they can say \"send it\" or \"cancel\". "
                 "Never say the email was sent.", ("to", "subject", "body"))
+
+        # Something to do in whatever is on screen, which no other tool covers: hand it to the
+        # screen agent (Freefall). Offered only at the Advanced access level, and the agent
+        # still asks for the user's go-ahead in its own console before it touches anything.
+        if desktop is not None and re.search(
+                r"\b(click|tap|press|scroll|drag|select|fill|tick|untick|check|uncheck|choose|pick|upload|attach|"
+                r"download|close|type|rename|drag|resize|play|pause|skip|sign in|log in|"
+                r"(?:on|in) (?:my|the|this) (?:screen|window|page|app|form|popup|dialog)|this (?:window|page|popup|button|form|dialog))\b",
+                query, re.I):
+            self.names["desktop_task"] = (
+                "Hand a task to the screen agent, which looks at the user's screen and operates the mouse and keyboard to "
+                "carry it out. Use it only when the user asks for something to be done in an app or page on screen and no "
+                "other tool can do it. Pass one clear instruction in plain words. It opens a separate console where the "
+                "user must allow it; you will not see the outcome, so say that it was started, never that it was done.", "task")
 
     def schemas(self):
         def keys(key):
@@ -80,7 +94,7 @@ class Tools:
             self.seen.add(signature)
             value = arg[key].strip() if not isinstance(key, tuple) else json.dumps(arg, sort_keys=True)
             effect = (name, value.casefold())
-            if name in ("open_app", "open_url", "run_routine", "draft_email") and effect in self.effects:
+            if name in ("open_app", "open_url", "run_routine", "draft_email", "desktop_task") and effect in self.effects:
                 result = dict(self.effects[effect], repeated="Already done for this request; not repeated.")
             elif name == "find_apps":
                 result = self.actions.apps.search(value)[:40]
@@ -96,6 +110,8 @@ class Tools:
                 if not self.actions.app(value):
                     raise ValueError("App not found. Use find_apps or add an executable/voice alias in the Apps tab.")
                 result = {"message": f"Launch requested for {value}; window state has not been verified."}
+            elif name == "desktop_task":
+                result = {"message": self.desktop(value)}
             elif name == "draft_email":
                 browser = re.search(r"\b(brave|chrome|edge|firefox)\b", self.query, re.I)
                 result = {"message": self.workflows.draft_for_tool(arg["to"], arg["subject"], arg["body"],
@@ -109,7 +125,7 @@ class Tools:
                 if not text.startswith("Ran "):
                     raise ValueError(text)
                 result = {"message": text}
-            if name in ("open_app", "open_url", "run_routine", "draft_email"):
+            if name in ("open_app", "open_url", "run_routine", "draft_email", "desktop_task"):
                 self.effects.setdefault(effect, dict(result))
             if isinstance(result, list):
                 for item in result:

@@ -461,6 +461,9 @@ summary { cursor: pointer; color: var(--link); font: 600 14px var(--display); le
 .switches .access-levels button:last-child { border-right: 0; }
 .switches .access-levels button[aria-checked="true"] { background: var(--a); color: var(--ink); }
 .access-help { font-size: 11px; line-height: 1.5; color: var(--muted); margin-top: 6px; }
+.switches .session-control button { justify-content: center; border: 1px solid var(--a); color: var(--a); font: 600 16px var(--display); min-height: 34px; }
+.switches .session-control button[aria-pressed=true] { color: var(--ink); background: var(--a); }
+.session-control small { display: block; margin: 5px 0; font: 11px/1.4 var(--mono); color: var(--muted); }
 
 /* ——— task progress ——— */
 .task { border-left: 2px solid var(--live); padding-left: 8px; flex: 0 1 auto; min-height: 20px; display: flex; flex-direction: column; overflow: hidden; }

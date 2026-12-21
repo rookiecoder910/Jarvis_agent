@@ -17,7 +17,7 @@ ACCESS_HELP = {
     "chat": "Chat only. No apps, screen, files or web lookups.",
     "read": "Read only. May look things up, read indexed documents, the screen and system status. Changes nothing.",
     "control": "Computer control. May open apps and websites, write in documents it creates, control media and windows.",
-    "advanced": "Advanced automation. Adds model-driven mouse and keyboard control (Freefall) and Harness coding tasks.",
+    "advanced": "Advanced automation. Adds Ultron Computer Control with live consent and Harness coding tasks.",
 }
 
 # capability -> lowest access level that permits it
@@ -50,6 +50,30 @@ class Policy:
         self._lock = threading.Lock()
         self.private_chat = False  # temporary conversation: nothing is written to history
         self.listeners = []
+        self._grant = None  # lives only in this Ultron process
+
+    def _scope(self):
+        brain = self.cfg.get("brain") or {}
+        return (self.access(), self.mode(), self.privacy(), self.private_chat,
+                brain.get("provider"), brain.get("gemini_model"), brain.get("cloud_model"),
+                (self.cfg.get("freefall") or {}).get("planner"))
+
+    def grant_control(self, provider):
+        with self._lock:
+            self.require("freefall")
+            if self.privacy():
+                raise Denied("Turn off privacy mode before granting screen control.")
+            self._grant = (self._scope(), provider)
+
+    def revoke_control(self):
+        with self._lock:
+            self._grant = None
+
+    def control_grant(self):
+        with self._lock:
+            if self._grant is not None and self._grant[0] != self._scope():
+                self._grant = None
+            return self._grant
 
     # ── computer access ──────────────────────────────────────────
     def access(self) -> str:
@@ -141,6 +165,7 @@ class Policy:
                 "accessHelp": ACCESS_HELP}
 
     def _changed(self) -> None:
+        self.revoke_control()
         for listener in list(self.listeners):
             try:
                 listener()

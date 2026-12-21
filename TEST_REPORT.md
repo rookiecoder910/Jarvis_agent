@@ -4,14 +4,14 @@ Last full run: 22 December 2026 (second session, after the live checks).
 
 ```
 python -X utf8 -m unittest discover -s . -p "test_ultron*.py"
-Ran 339 tests in 21s — OK
+Ran 354 tests in 18s — OK
 ```
 
 The baseline before this upgrade was 97 tests; the first session ended at 253. Every test and every real-model run uses a temporary database; `data/ultron.sqlite3` is not written by them.
 
 Four kinds of evidence are kept apart below: **simulated** (unit tests with fakes), **live read-only**, **live on the desktop**, and **benchmarks**. Anything not listed as live has not been exercised on the real desktop or with a real microphone.
 
-## 1. Simulated tests (339)
+## 1. Simulated tests (354)
 
 No real windows, keystrokes, Office, network, microphone or model.
 
@@ -20,6 +20,8 @@ No real windows, keystrokes, Office, network, microphone or model.
 | `test_ultron_engine.py` | 53 | Task states, effects ledger, cancel, access levels, modes, privacy, document create/edit/save, Hinglish, GitHub follow-ups, memory, conversations, first-session regressions |
 | `test_ultron_system.py` | 52 | Media keys, volume, windows, folders, file search, system status, permission checks |
 | `test_ultron_retrieval.py` | 28 | Provider fallback, time budgets, dedupe, cache, failure reasons, news age |
+| `test_ultron_bar.py` | 7 | **New.** When the floating bar shows and hides, which events reach it, its buttons |
+| `test_ultron_screen_agent.py` | 8 | **New.** Choice of the screen agent's model by mode and privacy, the key kept out of text and command line, consent flags, the hand-off tool and its access level |
 | `test_ultron_mail.py` | 26 | **New.** Spoken addresses, email requests in English and Hinglish, the draft address, confirmation before sending, refusal when the draft is not in front, access levels. The browser and the Send key are mocks |
 | `test_ultron_voice.py` | 31 | **New.** Wake-name matching, self-trigger protection, microphone reconnection, spoken Hinglish commands, GPU fallback and library lookup, latency bookkeeping |
 | `test_ultron_ollama.py` | 25 | Warm-up options, caches, model ownership, release, cancel during load, dead-server detection |
@@ -90,6 +92,11 @@ Taken from `logs/ultron.log` after the user spoke to the running app. I did not 
 | Echo guard, microphone reconnection | Not deliberately exercised |
 
 The session included "Can you open Brave browser and search gmail.com and compose our leave mail for me?", which the app at that time could not do. That sentence is now a test case.
+
+### Floating bar and screen agent (22 December, about 04:55)
+
+- **Floating bar**, opened on its own with a stand-in for Ultron: visible, always on top, 582×148 px at this display scale; appearing did not change the foreground window; a pushed reply displayed; Enter in the text box, Mic and Stop reached the backend; the hide button hid it. Not seen running alongside the full app.
+- **Screen agent, dry run, local `qwen3.5:4b`:** asked which window was in front, it captured the screen and answered with one sentence after 43 s. Nothing was clicked. I did not check the answer against the screen. No live (clicking) run and no run with a cloud planner was made.
 
 ### Email
 

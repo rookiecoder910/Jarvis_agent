@@ -40,7 +40,7 @@ interface Settings {
   inputDevices: { id: number; name: string }[];
   visionModel: string;
   automationStyle?: string;
-  policy?: { access: string; mode: string; privacy: boolean; privateChat: boolean; autoCloud: boolean; accessHelp: Record<string, string> };
+  policy?: { access: string; mode: string; privacy: boolean; privateChat: boolean; autoCloud: boolean; accessHelp: Record<string, string>; sessionControl: boolean; screenProvider: string };
 }
 interface TaskStep { title: string; status: string; detail: string }
 interface TaskView { id: string; request: string; intent: string; status: string; steps: TaskStep[] }
@@ -302,6 +302,21 @@ export default function UltronApp() {
       if (!result?.ok) throw new Error();
     } catch {
       setAccessError("Couldn’t change computer access. Check the core connection.");
+    } finally {
+      setAccessBusy(false);
+    }
+  };
+
+  const sessionControl = async () => {
+    const p = settings?.policy;
+    if (!p || accessBusy || !bridge) return;
+    setAccessBusy(true);
+    setAccessError("");
+    try {
+      const result = await api("session_control", !p.sessionControl, p.screenProvider);
+      if (!result?.ok) setAccessError(result?.error || "Couldn’t change session access.");
+    } catch {
+      setAccessError("Couldn’t reach Ultron.");
     } finally {
       setAccessBusy(false);
     }
@@ -592,7 +607,19 @@ export default function UltronApp() {
                     title={policy.accessHelp?.[id]} onClick={() => void setAccess(id)}>{label}</button>
                 ))}
               </div>
-              <p className="access-help">{policy.accessHelp?.[policy.access]}</p>
+              {policy.access !== "advanced" && <p className="access-help">{policy.accessHelp?.[policy.access]}</p>}
+            </div>
+          )}
+          {policy?.access === "advanced" && (
+            <div className="session-control">
+              <button type="button" aria-pressed={policy.sessionControl}
+                disabled={!bridge || accessBusy || (!policy.sessionControl && (policy.privacy || taskRunning))}
+                onClick={event => { if (event.nativeEvent.isTrusted) void sessionControl(); }}>
+                {policy.sessionControl ? "Revoke session control" : "Allow control this session"}
+              </button>
+              <small>{policy.privacy ? "Unavailable in privacy mode." :
+                (policy.screenProvider === "Local" ? "Local screen access" : "Screenshots to " + policy.screenProvider)
+                + " · Mouse & keyboard. Sensitive actions still ask. Stop revokes."}</small>
             </div>
           )}
           {accessError && <p className="access-error" role="alert">{accessError}</p>}

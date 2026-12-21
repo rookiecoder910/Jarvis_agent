@@ -226,6 +226,23 @@
     It never sends without that "send it", and only while the draft is the
     tab in front. Needs the CONTROL access level.
 
+  FLOATING BAR: when another program is in front, a small Ultron bar stays on
+    top of the screen. Type a follow-up and press Enter, or press Mic. Esc or
+    Stop cancels. X hides it until you go back to the Ultron window.
+
+  ULTRON COMPUTER CONTROL (ADVANCED access level):
+    Ultron, open Canva and create five slides about AI
+    Ultron, in the photo editor, resize the selected layer
+    Ultron, on my screen, click the Compose button
+    Ultron, close the cookie popup on this page
+    Ultron, use my computer to rename the first file to notes
+    Click Allow control this session to authorize the displayed screen provider,
+    mouse and keyboard until Stop, revocation or exit. Otherwise type live in
+    the console for each task. Sensitive actions still ask individually.
+    Open Notepad and type Hello from Ultron (session keyboard, blank tab only).
+    In ONLINE mode with a cloud brain, pictures of your screen go to that
+    provider. Set "freefall" -> "planner": "local" to keep it on this PC.
+
 --------------------------------------------------------------------------
 11. ACCESS LEVELS, MODES AND PRIVACY
 --------------------------------------------------------------------------
@@ -233,7 +250,7 @@
     CHAT      talk only
     READ      may look things up, read the screen and files
     CONTROL   may open apps and sites, write documents, control media/windows
-    ADVANCED  also Freefall desktop tasks and coding agents
+    ADVANCED  also Ultron Computer Control and coding agents
   Top bar:  OFFLINE (nothing leaves the PC) / AUTO (local first) / ONLINE
   Setup -> Privacy and automation: privacy mode, direct or visible typing,
     pointer preview, "allow cloud in Auto".

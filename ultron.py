@@ -69,6 +69,7 @@ class UiBridge:
 
     def __init__(self):
         self.window = None
+        self.bar = None           # ultron_bar.BarController: the small bar shown over other programs
         self.ready = threading.Event()
         self._q: queue.Queue = queue.Queue()
         self._lock = threading.Lock()
@@ -108,6 +109,8 @@ class UiBridge:
                     self._frame = None
             if not evs:
                 continue
+            if self.bar is not None:
+                self.bar.push(evs)
             try:
                 self.window.evaluate_js(
                     "window.__ultron && window.__ultron(" + json.dumps(evs) + ")")
@@ -245,7 +248,8 @@ class UltronCore:
                 "wake": bool(self.cfg.get("speech", "wake_enabled", False)),
                 "speak": bool(self.cfg.get("voice", "enabled", True)),
             },
-            "policy": self.policy.snapshot(),
+            "policy": dict(self.policy.snapshot(), sessionControl=self.policy.control_grant() is not None,
+                           screenProvider=self._screen_provider()),
             "automationStyle": (self.cfg.get("automation") or {}).get("style", "direct"),
             "models": models,
             "model": model if model in models or model == "auto" else model,
@@ -325,6 +329,28 @@ class UltronCore:
         except Exception:
             pass
 
+    def _screen_provider(self):
+        from ultron_freefall import choose_planner
+        return choose_planner(self.cfg)["cloud"] or "Local"
+
+    def session_control(self, enabled, provider):
+        import ultron_policy
+        if type(enabled) is not bool:
+            return {"ok": False}
+        if enabled:
+            if self.thinking or self._screen_provider() != provider:
+                self.push_settings()
+                return {"ok": False, "error": "Wait for idle and check the screen provider."}
+            try:
+                self.policy.grant_control(provider)
+            except ultron_policy.Denied as exc:
+                return {"ok": False, "error": str(exc)}
+        else:
+            self.policy.revoke_control()
+            self.stop()
+        self.push_settings()
+        return {"ok": True, "enabled": enabled}
+
     def set_access(self, level):
         import ultron_policy
         try:
@@ -349,6 +375,7 @@ class UltronCore:
         except (ValueError, OSError) as e:
             return {"ok": False, "error": str(e)}
         if mode != old:
+            self.brain.cancel()
             self.speaker.stop()
             self.msg("sys", {"offline": "Offline mode. Local model, local speech recognition and the Windows voice only. No web lookups or cloud AI.",
                              "auto": "Auto mode. Built-in commands and the local model first. Web lookups allowed. Cloud AI only if you enabled it for Auto in Setup.",
@@ -785,6 +812,9 @@ class UltronCore:
             self.set_state("thinking" if self.thinking else "idle")
 
     def stop(self) -> None:
+        if getattr(self, "policy", None) and self.policy.control_grant() is not None:
+            self.policy.revoke_control()
+            self.push_settings()
         self.voice_cancel.set()
         self.schedule_cancel.set()
         self.index_cancel.set()
@@ -1059,8 +1089,8 @@ class UltronCore:
         if not enabled:
             self._revoke()
         if enabled != old:
-            self.msg("sys", "Computer access on. Freefall still requires live consent." if enabled else
-                     "Computer access off. Scheduled routines paused. Press Esc twice to stop an active Freefall session.")
+            self.msg("sys", "Computer access on. Ultron Computer Control requires live consent." if enabled else
+                     "Computer access off. Scheduled routines paused. Press Esc twice to interrupt desktop input.")
         self.push_settings()
         return {"ok": True, "enabled": enabled}
 
@@ -1234,6 +1264,8 @@ class UltronCore:
         self.push_settings()
 
     def shutdown(self) -> None:
+        self.policy.revoke_control()
+        self.brain.cancel()
         self.tasks_stop.set()
         self.schedule_cancel.set()
         self.index_cancel.set()
@@ -1294,6 +1326,9 @@ class Api:
 
     def set_access(self, level):
         return self._core.set_access(str(level))
+
+    def session_control(self, enabled, provider):
+        return self._core.session_control(enabled, provider)
 
     def set_mode(self, mode):
         return self._core.set_mode(str(mode))
@@ -1408,6 +1443,14 @@ def main():
         window.events.closed += core.shutdown
     except Exception:
         pass
+    try:
+        import ultron_bar
+        ui.bar = ultron_bar.create(webview, url.rsplit("/", 1)[0] + "/bar.html", core, core.cfg, window, "U.L.T.R.O.N.")
+        if ui.bar is not None:
+            ui.bar.start()
+            window.events.closed += lambda: (ui.bar.stop(), ui.bar.window.destroy())
+    except Exception as problem:
+        print(f"Floating bar unavailable: {problem}")
     webview.start(debug=bool(os.environ.get("ULTRON_DEBUG")))
     core.shutdown()
     os._exit(0)

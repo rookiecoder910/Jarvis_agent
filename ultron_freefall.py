@@ -1,4 +1,4 @@
-"""Explicit Freefall console bridge; it never bypasses Freefall's safety prompts."""
+"""Ultron Computer Control. The Windows executor owns consent and input safety."""
 import mmap
 import os
 import secrets
@@ -46,7 +46,42 @@ def _watch(proc, page):
             time.sleep(.016)
 
 
-def launch(task: str, live: bool = False, *, local_desktop=False) -> str:
+LOCAL_PLANNER = {"provider": "ollama:qwen3.5:4b", "env": {"FREEFALL_OLLAMA_BASE_URL": "http://127.0.0.1:11434/v1"},
+                 "label": "local Qwen", "cloud": ""}
+
+
+def choose_planner(cfg) -> dict:
+    """Which model looks at the screen and plans the clicks for a Freefall session.
+
+    freefall.planner in the settings: "local" always uses the local model; "auto" (default)
+    uses the cloud brain only in Online mode; "brain" uses it whenever the network is allowed.
+    A cloud planner receives pictures of the screen, so it is never chosen in Offline or
+    Privacy mode, and the reply always says where the screen is going."""
+    import ultron_policy
+    setting = str((cfg.get("freefall") or {}).get("planner", "auto")).lower()
+    provider = cfg.get("brain", "provider", "ollama")
+    policy = ultron_policy.current
+    if setting == "local" or provider not in ("gemini", "openai") or policy is None or not policy.network("cloud"):
+        return dict(LOCAL_PLANNER)
+    if setting != "brain" and policy.mode() != "online":
+        return dict(LOCAL_PLANNER)
+    try:
+        import ultron_cloud
+        if provider == "gemini":
+            key, spec = ultron_cloud.gemini_key(), "gemini:" + str(cfg.get("brain", "gemini_model", "") or "")
+            variable, company, name = "GEMINI_API_KEY", "Google", "Gemini"
+        else:
+            key, spec = ultron_cloud.api_key(), "openai:" + str(cfg.get("brain", "cloud_model", "") or "")
+            variable, company, name = "OPENAI_API_KEY", "OpenAI", "OpenAI"
+    except Exception:
+        return dict(LOCAL_PLANNER)
+    if not key or spec.endswith(":"):
+        return dict(LOCAL_PLANNER)
+    # The key goes to the child process's environment only. It is never logged or returned in text.
+    return {"provider": spec, "env": {variable: key}, "label": name, "cloud": company}
+
+
+def launch(task: str, live: bool = False, *, local_desktop=False, planner=None, session=None) -> str:
     global _process
     import ultron_policy
     try:
@@ -55,27 +90,35 @@ def launch(task: str, live: bool = False, *, local_desktop=False) -> str:
         return str(denied)
     task = task.strip()
     if not task or len(task) > 2000 or "\x00" in task:
-        return "Give a non-empty Freefall task of at most 2000 characters."
+        return "Give a non-empty desktop task of at most 2000 characters."
     if os.name != "nt":
-        return "The Freefall bridge currently supports Windows only."
+        return "Ultron Computer Control currently supports Windows only."
     exe = Path(os.environ.get("ULTRON_FREEFALL_EXE", r"D:\freefall\.venv\Scripts\freefall.exe")).expanduser()
     if not exe.is_file():
-        return "Freefall was not found. Set ULTRON_FREEFALL_EXE to its launcher."
+        return "The computer control engine was not found. Check ULTRON_FREEFALL_EXE."
     with _lock:
         if _process is not None and _process.poll() is None:
-            return "Freefall is already running. Use its console; Esc twice stops live control."
+            return "Computer control is already running. Use its console; Esc twice stops live control."
         args = [str(exe), "run", f"--text={task}"]
         env = os.environ.copy()
         env.pop(_HALO_ENV, None)
         env.pop(_TYPING_ENV, None)
-        if local_desktop:
+        env.pop("ULTRON_CONTROL_V1", None)
+        if planner is None and local_desktop:
+            planner = LOCAL_PLANNER
+        if planner:
             # Session-only overrides. Do not inherit a remote Ollama URL or
             # change the planner used by ordinary Freefall CLI sessions.
-            args.extend(["--provider", "ollama:qwen3.5:4b"])
-            env["FREEFALL_OLLAMA_BASE_URL"] = "http://127.0.0.1:11434/v1"
+            args.extend(["--provider", planner["provider"]])
+            env.update(planner["env"])
         page = None
         if live:
             args.append("--live")
+            if session is not None:
+                if session.cancel.is_set():
+                    return "Computer control cancelled."
+                args.append("--ultron-session")
+                env["ULTRON_CONTROL_V1"] = session.token
             env[_TYPING_ENV] = ("blank-notepad" if re.search(r"\b(?:blank|empty) notepad\b", task, re.I)
                                 else "native")
             try:
@@ -88,19 +131,25 @@ def launch(task: str, live: bool = False, *, local_desktop=False) -> str:
         except OSError as exc:
             if page is not None:
                 page.close()
-            return f"Freefall could not start: {exc}"
+            return f"Computer control could not start: {exc}"
+        if live and session is not None:
+            session.proc = _process
         if page is not None:
             try:
                 threading.Thread(target=_watch, args=(_process, page), daemon=True,
                                  name="FreefallHalo").start()
             except RuntimeError:
                 page.close()
-    if live and local_desktop:
-        return ("Requested a Freefall session with local Qwen. Type live in its console to allow screen access, "
+    if live and planner and planner.get("cloud"):
+        return (f"Ultron Computer Control uses {planner['label']}. Pictures of your screen will be sent to "
+                f"{planner['cloud']} while it runs. Type live in its console to allow it to see the screen, move the mouse and type. "
+                "Press Esc twice to stop. The result appears in that console.")
+    if live and (local_desktop or planner):
+        return ("Ultron Computer Control uses local Qwen. Type live in its console to allow screen access, "
                 "mouse control and typing. Review its prompts. Press Esc twice to stop. Check the console for results.")
     if live:
-        return "Freefall opened in a console. Type live there to authorize control; Esc twice stops it."
-    return "Freefall opened in dry-run mode. See its console for the proposed actions."
+        return "Ultron Computer Control requested. Type live in the console to authorize control; Esc twice stops it."
+    return "Ultron requested a dry-run. See the console for the proposed actions."
 
 def handle_request(request: str, allow_actions: bool = False):
     match = re.fullmatch(r"freefall\s+(dry run|live)(?:\s+(.+))?", request.strip(), re.I | re.S)
@@ -119,6 +168,10 @@ def desktop_task(request):
                             r"(?:\s+to\s+|\s+and\s+|:\s*)(.+)", text, re.I | re.S)
     if explicit:
         return explicit[1].strip()
+    on_screen = re.fullmatch(r"(?:on|in) (?:my |the |this )?(?:screen|window|page|app)[,:]?\s+(.+)", text, re.I | re.S) \
+        or re.fullmatch(r"(.+?)[,\s]+(?:on|in) (?:my |the |this )(?:screen|window|page)(?: for me)?[\s.!?]*", text, re.I | re.S)
+    if on_screen and not re.match(r"(?:what|why|how|who|which|where|when|is|are|does|do|don't|never|explain|describe|read|analy[sz]e|tell)\b", on_screen[1], re.I):
+        return on_screen[1].strip()
     operation = r"(?:(?:double[- ]|right[- ])?click|move (?:the |my )?(?:mouse|cursor)|drag|scroll|type|press)\s+"
     if re.match(operation, text, re.I) or re.match(
             r"(?:open|launch|start)\s+[^,\n]{1,80}?(?:,\s*|\s+(?:and(?: then)?|then)\s+)" + operation, text, re.I):

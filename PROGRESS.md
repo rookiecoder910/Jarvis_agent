@@ -4,7 +4,7 @@ Updated 22 December 2026 (second session, after the live checks). Nothing has be
 
 ## Where things stand
 
-- **339 tests pass** (97 before the upgrade, 253 at the end of the first session). Details in [TEST_REPORT.md](TEST_REPORT.md).
+- **354 tests pass** (97 before the upgrade, 253 at the end of the first session). Details in [TEST_REPORT.md](TEST_REPORT.md).
 - The plan and phase status are in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md); the starting audit is in [ULTRON_AUDIT.md](ULTRON_AUDIT.md).
 - The rebuilt interface is installed in `ultron_ui/`.
 - The approved live checks were run on the real desktop: Notepad, Word, Excel, PowerPoint, Brave and the pointer halo. All passed after one fix (below). Voice with a real microphone is the only live check left.
@@ -30,6 +30,8 @@ Updated 22 December 2026 (second session, after the live checks). Nothing has be
 | Email with any brain | The built-in email command runs before any model is consulted, so it behaves the same with the local model, Gemini or OpenAI. For wording it does not recognise, every brain is offered a `draft_email` tool (to, subject, body) that opens the same draft and never sends; "send it" is still the user's. Run live with Gemini and with `qwen3.5:4b`. | `ultron_tools.py`, `ultron_agent.py`, `ultron_workflows.py` (`draft_for_tool`) |
 | Mis-heard email requests | Seen in two real sessions: Whisper wrote "compose on mail" and "search even.com", the email command did not match, and the browser command typed the whole instruction into a Google search in Brave. Any sentence that asks to compose, write, draft or send a mail is now an email request, and the browser command refuses to search an instruction that goes on to compose or write something. | `ultron_mail.py` (`_LOOSE`), `jarvis_brain.py` |
 | Speech model loaded at start-up | The first spoken command after starting took 3.2 to 3.4 s to recognise because the model loaded then; later ones took 0.5 s. It now loads in the background at start-up. Not yet timed in the running app. | `ultron.py` (`_warm_speech`) |
+| Floating command bar | A small always-on-top bar appears whenever another program is in front of Ultron: text box, Mic, Stop, open-Ultron and hide buttons, and the latest reply. It shows without taking keyboard focus and hides when Ultron's own window is in front. `ui.floating_bar: false` turns it off. Run live on its own; not yet seen alongside the full app. | `ultron_bar.py`, `ultron_ui_src/public/bar.html`, `ultron.py` |
+| Screen agent reachable for general requests | Freefall, the installed screen agent, was only reached by "click/type/scroll …" wording and always planned with local Qwen. Now: "on my screen, …" and "… on this page" reach it; every brain is offered a `desktop_task` tool at the Advanced level; and the planning model follows `freefall.planner` (auto: the cloud brain in Online mode, otherwise local). Freefall's own "type live" confirmation and Esc-Esc stop are unchanged. | `ultron_freefall.py` (`choose_planner`), `ultron_tools.py`, `ultron_agent.py` |
 | Latency log fix | A reply stopped before it spoke left its timer armed, so the next thing Ultron said was logged as "first sound 80.5 s". Seen in the first real voice session. | `ultron.py` |
 | Requested row count | "five rows" now gives five rows even when the model returns twelve. | `ultron_workflows.py` |
 | Ollama liveness | `is_up()` no longer reports a dead server as up for up to 5 seconds. | `ultron_ollama.py` |
@@ -46,6 +48,8 @@ Updated 22 December 2026 (second session, after the live checks). Nothing has be
 | `speech.reconnect` | true | Reopen the microphone automatically after a dropout. |
 | `speech.beam_size` | 5 | Whisper beam width. Lowering it did not make recognition faster here. |
 | `speech.whisper_device` | cpu | `cuda` uses the GPU. Set to `cuda` on this PC. |
+| `ui.floating_bar` | true | Show the small command bar over other programs. |
+| `freefall.planner` | auto | Model that looks at the screen for Freefall: `auto` (cloud brain only in Online mode), `local`, or `brain`. A cloud planner is sent pictures of the screen. |
 | `brain.recall_archive` | true | Bring matching exchanges from older conversations to the local model. |
 
 Settings from the first session (`brain.access_level`, `mode`, `privacy.enabled`, `routing.auto_cloud`, `automation.style`, `brain.unload_on_exit`, `brain.stop_ollama_on_exit`) are unchanged.
@@ -61,6 +65,8 @@ Settings from the first session (`brain.access_level`, `mode`, `privacy.enabled`
 - **First real voice session (22 December, 04:01 to 04:14, in `logs/ultron.log`):** recognition took 0.4 to 0.7 s on the GPU and the first spoken word came 1.7 to 5.5 s after the user stopped talking. The wake name was detected 5 times and missed 4 times, and several recordings were not understood at all. The misses were not examined. The echo guard and microphone reconnection were not deliberately exercised.
 - **Email: the draft was run live, the send was not.** A draft to a placeholder address opened in Brave with the fields filled and the tab titled "Compose Mail", as the code expects. Pressing Send (Ctrl+Enter) and Gmail leaving the page afterwards are still unproven, because a real send needs the user.
 - In the second real voice session the configured brain was Gemini (Online mode) with `gemma4:latest` as the local model. Gemini returned HTTP 503 once and the local fallback took 19 s; `gemma4:latest` is 9.6 GB and does not fit the 6 GB GPU. A Gmail interface in another language would not be recognised, and nothing would be sent.
+- **The screen agent has not done a live task from Ultron in these sessions.** One dry run with local `qwen3.5:4b` read the screen and answered in 43 s for a single step, which is too slow to be useful. Planning with Gemini has not been run, because it sends pictures of the screen to Google and that first run should be the user's.
+- A screen-agent session still opens its own console and needs "live" typed there. Its result is not read back into Ultron, so Ultron can only say it was started.
 - Email goes to an address only. Names ("send it to Rahul") are not looked up; Ultron asks for the address.
 - The live desktop checks drove the brain directly with typed requests, a temporary settings file and a temporary database. They did not go through the app window.
 - GPU memory is close to full when the Ollama model and Whisper are both loaded (about 1 GB free). If another program takes that memory, recognition falls back to the CPU for the rest of the session.

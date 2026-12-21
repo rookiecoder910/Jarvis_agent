@@ -1,3 +1,4 @@
+from ultron_freefall import LOCAL_PLANNER
 """Offline checks: no mic/camera capture, model downloads, or desktop actions."""
 import json
 import queue
@@ -115,7 +116,7 @@ class FeatureTests(unittest.TestCase):
             ("Move the cursor to the title", "Move the cursor to the title"),
         ]:
             self.assertEqual(self.brain.quick_command(request), "Awaiting consent")
-            launch.assert_called_once_with(task, live=True, local_desktop=True)
+            launch.assert_called_once_with(task, live=True, planner=LOCAL_PLANNER)   # local model unless Online with a cloud brain
             launch.reset_mock()
         self.assertIsNone(self.brain.quick_command("How do I click a button?"))
         self.assertIsNone(self.brain.quick_command("type Hello", original=False))

@@ -1,54 +1,49 @@
-# Freefall bridge (experimental)
+# Ultron Computer Control
 
-Jarvis launches the existing Freefall CLI through an explicit quick command. This is a console bridge, not a port of Freefall or Skydive and not feature parity with either.
+Choose **Computer access → Advanced automation**. In chat or by voice try:
 
-## Usage
-Enable computer actions in Jarvis settings. Enter `freefall dry run <task>` for dry-run mode, or `freefall live <task>` to request live mode.
-A separate console opens. Live mode still requires Freefall's terminal consent and action confirmations. Esc twice is the emergency stop. Follow the console for errors and results.
-Windows only. Default launcher: `D:\freefall\.venv\Scripts\freefall.exe`. Set `ULTRON_FREEFALL_EXE` to another launcher path if needed. Freefall and its backend configuration remain separate prerequisites.
-Dry-run does not execute proposed actions, but is not an offline or privacy mode: Freefall may capture and send screen data to its configured backend.
+- “Open the photo editor and resize the selected layer.”
+- “In Figma, select the top layer.”
+- “Click the blue button on this page.”
+- “Use my computer to …” followed by one full task, for any app.
 
-## Boundaries
-The bridge passes the task as one argument without a shell, keeps Freefall's prompts, and rejects concurrent launches within this Jarvis process. Jarvis's existing one-shot screen analysis remains separate. The GUI was not changed.
-This has not been exercised against a real backend or live desktop. Console output is not streamed into Jarvis. Closing Jarvis does not guarantee the child has stopped; use Freefall's stop mechanism and verify the console exits.
+The last form explicitly chooses visual control. Otherwise Ultron keeps its native shortcuts for tasks such as opening a single app, GitHub search and editing a document it created. Direct UI requests and recognized compound app instructions go to one screen session with the original goal. Ambiguous phrasing can still fall outside the router. A generated answer, search result or saved conversation cannot authorize an extra screen session.
 
-## Analysis and validation
-Freefall's substantive logic is Python source; its executable is a launcher. Source review found change-gated capture, a safety gate, user-input interruption and a kill switch. The bridge delegates those features to Freefall.
-Ghidra imported Skydive.exe as a 64-bit PE with Swift symbols. DesktopCapture-related symbols and USER32 imports including SendInput and SetWindowsHookExW are present. One referenced function has call sites using hook IDs 13 and 14. Auto-analysis was still running and decompilation had unresolved details; this is not a complete reconstruction.
-Mocked bridge and Jarvis routing tests plus existing screen-analysis regression tests passed. No live computer action was tested.
+Choose **Allow control this session** to authorize the displayed screen provider, mouse and keyboard for this app session. This includes subsequent voice requests. The grant exists only in memory. Stop, Revoke, closing Ultron or changing privacy, mode or access ends it. Without that grant, review the task and planner and type **live** for each screen session. Sensitive or uncertain actions still ask separately. At a Run it? [y/N] prompt review the action and use y then Enter only if you agree.
+
+With a grant, “Open Notepad and type Hello from Ultron” moves the marked pointer and uses real Windows keyboard events locally. Only short printable literal text in a verified blank Notepad tab qualifies. It checks focus, text, caret and pointer position between characters. It cannot press Enter, save, send or overwrite an existing document. Older native document commands still work without the grant.
+
+**Stop** requests cancellation. **Esc twice** interrupts the screen executor. A new chat turn cancels the previous request. An open terminal prompt can remain after Stop. Close it before retrying. A late initial approval cannot authorize a revoked session. Check for partial work before starting again.
+
+## What the three implementations tell us
+
+| Component | Evidence | Role |
+| --- | --- | --- |
+| Ultron | `jarvis_brain.py`, `ultron_workflows.py`, `ultron_task.py` and `ultron_policy.py` | Owns voice/chat, context, access policy, deterministic workflows, task progress and history. The previous launch-only path could not distinguish an accepted task from a failed one. |
+| Freefall | `src/freefall/cli.py`, `brain/loop.py`, `capture/`, `act/`, `safety/` | Runs the general screen loop. It captures changed frames, plans actions, checks risk, executes, observes feedback, checks completion and handles interruption. Reuse this loop instead of introducing a script for each app. |
+| Skydive | Local `D:\ReverseAnalysis\Skydive.exe` and Ghidra project `FreefallSkydive.gpr`. Binary strings include CursorOverlayWindows, UserInputInterruption, approvals and screen recording diagnostics. | Reference for visible feedback and interruption. Static evidence does not establish the private planner, implementation equivalence or shared source. No separate Skyfall source tree was found. |
+
+## How sessions work
+
+`ultron_control.py` manages the task through the Windows executor in `ultron_freefall.py`. The command uses no shell. The separate process retains the interactive terminal and existing safety gate. A random Windows mapping carries a heartbeat, stop bit, session consent and status. It cannot approve individual risky actions. Loss of the heartbeat for five seconds revokes control. The child checks again after consent, before capture and before running the planner. During execution a lost lease triggers the existing kill switch and schedules held-input release. Actions already dispatched cannot be undone.
+
+Ultron waits for the child's final state. A zero exit code alone is insufficient. Completion is attributed to the engine, not independently verified by Ultron. Missing status, step limits, stalls, and unverified results do not count as success. The console holds detailed diagnostics. No screenshots or model-generated instructions are read back through this channel.
+
+The default planner is local Qwen on loopback unless Online mode selects a configured cloud provider. `freefall.planner=local` keeps planning local. The explicit `brain` option also permits the selected cloud planner in Auto when policy allows. Cloud planning sends screenshots to the provider. Keep sensitive content off screen and secrets out of tasks, which can appear in command lines, histories and executor logs.
+
+Windows launcher: `D:\freefall\.venv\Scripts\freefall.exe`, overridable via `ULTRON_FREEFALL_EXE`. The patched executor below is required for managed sessions. An older CLI should reject the new flag. Standalone sessions remain separate. The legacy `freefall live <task>` chat alias selects Ultron Computer Control. The diagnostic `freefall dry run <task>` uses the executor's own backend and may capture or transmit screen data even though it injects no input.
+
 ## Ultron pointer feedback on Windows
 After restarting Ultron, use the usual `freefall live <task>` command. Ultron
 passes a fresh, random, session-local shared-memory name to that live child.
-The integrated Freefall Windows backend publishes only coordinates and timing
+The Windows backend publishes only coordinates and timing
 after successful input dispatch. Ultron reads the newest position and flashes
 on button-down. No commands, keystrokes, task text or screen contents go
 through this channel. It has no role in authorization or interruption.
 
 There is no indicator for coordinate-free holds/releases, keyboard input, manual
 input, dry runs, standalone launches or unmodified Freefall installations.
-Fast events may merge into one pulse. Closing Ultron stops the display, not
-the child. Use Freefall's normal emergency stop if needed.
-
-## Desktop tasks from Ultron chat
-
-Say or type `Use my computer to open Notepad and type Hello`. Direct commands
-such as `click the Save button` or `open Notepad and type Hello` also request
-a Freefall console session. These routes select Ollama Qwen3.5:4b on
-127.0.0.1:11434 for the child process. The explicit `freefall live` and
-`freefall dry run` commands still use Freefall's configured provider.
-
-Review the task, type `live` in the console to allow control and check its
-prompts and results. Press Esc twice to interrupt. Only one session runs at
-a time. Ultron does not inject follow-up messages into a running session.
-The small cyan arrow marks Freefall's positioned mouse actions. Typing uses
-the Windows keyboard backend. Keep passwords and secrets out of tasks, which
-can appear in chat history, command-line arguments and Freefall logs.
-
-Ultron stores up to 200 chat exchanges locally. The UI restores the newest
-20. Local Ollama chat can also use up to two older keyword-matched exchanges
-in addition to recent context. Mention a distinctive project or topic name
-to revisit it. Use `clear chat` to remove chat history. Explicit saved facts
-are managed separately with `list memories` and `forget memory <number>`.
+Fast events may merge into one pulse.
 
 ### Verified Windows typing
 
@@ -73,14 +68,14 @@ unverifiable controls such as browser content, and ambiguous blank targets.
 It does not paste text, change the system cursor or alter standalone Freefall.
 
 
-## Reproduce the Windows integration
+## Reproduce the Windows executor
 
-The optional [Windows patch](integrations/freefall/ultron-windows.patch) targets
+The required [Windows patch](integrations/freefall/ultron-windows.patch) targets
 Freefall commit `67d375713405aab12cea4bc5eadab121d822af71`. Its
 [MIT license](integrations/freefall/LICENSE) is included. From that Freefall
 checkout, run `git apply --check <path-to-ultron-windows.patch>` before
 `git apply <path-to-ultron-windows.patch>`. Skip this step if your checkout
-already contains the integration. The Windows typing guard uses pywin32 in
+already contains all seven patched files. The Windows typing guard uses pywin32 in
 Freefall's Python environment.
 
 Plain document dictation in Ultron uses native app APIs directly. The live

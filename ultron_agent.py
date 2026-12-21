@@ -44,6 +44,18 @@ def clip(result, limit=6000):
     return result if len(result) <= limit else result[:limit] + " …[shortened]"
 
 
+def _desktop(brain):
+    """The screen agent as a callable, or None below the Advanced access level."""
+    import ultron_policy
+    if not ultron_policy.allows("freefall") or not brain.cfg.get("brain", "allow_actions", True):
+        return None
+
+    def start(task):
+        from ultron_freefall import choose_planner, launch
+        return launch(task, live=True, planner=choose_planner(brain.cfg))
+    return start
+
+
 def run_agent(brain, text, on_token):
     from jarvis_brain import ModelTooLarge, SentenceSplitter, StreamFilter
 
@@ -72,6 +84,8 @@ def run_agent(brain, text, on_token):
         if "tools" not in caps:
             brain.log(f"{model} has no native tool support; using chat only.", "orange")
             return brain._ask_llm(text, on_token, chat_only=True)
+    # Direct screen instructions have already been handled by the request router.
+    # A model, webpage, or previous conversation cannot start another session.
     runtime = Tools(brain.actions, brain.personal, text, brain.on_tool, cancel, effects=getattr(brain, "_effects", None),
                     workflows=getattr(brain, "workflows", None))
     prompt = (f"You are Ultron, a helpful Windows assistant. Address the user as {brain.cfg.title}. "

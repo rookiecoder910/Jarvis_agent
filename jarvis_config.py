@@ -22,6 +22,8 @@ DEFAULTS: dict = {
     # are deliberately not defaulted here: ultron_policy derives them from older settings.
     "privacy": {"enabled": False},
     "routing": {"auto_cloud": False},       # Auto mode may use the cloud brain for hard requests
+    "ui": {"floating_bar": True},           # small always-on-top bar while another program is in front
+    "freefall": {"planner": "auto"},        # screen agent's model: auto | local | brain (see ultron_freefall.choose_planner)
     "automation": {"style": "direct"},      # direct | visible (word-by-word typing with a pointer halo)
     "assistant_name": "Ultron",
     "user_title": "sir",

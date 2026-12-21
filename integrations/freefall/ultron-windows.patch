@@ -67,10 +67,21 @@ index 94e0db7..8d5f527 100644
          if e.kind in {"key_down", "key_up"}:
              vk = VK_NAMES.get(e.key or "")  # already canonicalized by the parser
 diff --git a/src/freefall/cli.py b/src/freefall/cli.py
-index 590291d..25cc441 100644
+index 590291d..aca2639 100644
 --- a/src/freefall/cli.py
 +++ b/src/freefall/cli.py
-@@ -945,7 +945,15 @@ async def _run_async(args, cfg: Config) -> int:
+@@ -916,7 +916,9 @@ async def _run_async(args, cfg: Config) -> int:
+     out = Printer(clock)
+     tele = Telemetry(cfg.runs_dir, clock)
+     mode = "LIVE" if live else "dry-run (nothing is injected)"
+-    out(f"freefall {__version__} | mode={mode} | session {tele.session_id}")
++    session = getattr(args, "ultron_link", None)
++    title = "Ultron Computer Control" if session else f"freefall {__version__}"
++    out(f"{title} | mode={mode} | session {tele.session_id}")
+ 
+     provider = get_provider(cfg.provider, cfg)
+     for note in cfg.kept_local:
+@@ -945,7 +947,15 @@ async def _run_async(args, cfg: Config) -> int:
          return 2
      killswitch = KillSwitch()
      exec_backend = make_input_backend(live)
@@ -87,6 +98,117 @@ index 590291d..25cc441 100644
      call_soon = asyncio.get_running_loop().call_soon_threadsafe
  
      def capture_lost() -> None:
+@@ -971,6 +981,16 @@ async def _run_async(args, cfg: Config) -> int:
+         f"capture: {backend.name} display {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f} {unit} "
+         f"@{display.scale:g}x, <= {cfg.max_edge} px, {cfg.fps:g} fps max, change-gated"
+     )
++    if session:
++        if not session.valid():
++            tele.close()
++            return 130
++
++        def stop_from_ultron():
++            killswitch.trigger("Ultron stopped computer control")
++            call_soon(executor.release_all)
++
++        session.watch(stop_from_ultron)
+     capturer.start()
+ 
+     gate = SafetyGate(
+@@ -1078,7 +1098,13 @@ async def _run_async(args, cfg: Config) -> int:
+         request = tasks.add(task_text, activate=True)
+         brain.note_task_id = request.id
+         out(f"task: {task_text}")
++        if session:
++            if not session.valid():
++                return 130
++            session.report("running")
+         result = await brain.run(task_text)
++        if session:
++            session.report(result.status)
+     except KeyboardInterrupt:
+         killswitch.trigger("Ctrl+C")
+         raise
+@@ -1231,6 +1257,42 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
+ 
+ def cmd_run(args) -> int:
+     cfg = _config_from_args(args)
++    if getattr(args, "ultron_session", False):
++        if (sys.platform != "win32" or not sys.stdin or not sys.stdin.isatty()
++                or not args.live or args.yes_live or args.no_confirm
++                or args.no_tap or not cfg.confirmations or cfg.risk_check == "off"):
++            print("Ultron Computer Control requires interactive live safeguards.")
++            return 2
++        from .ultron_session import Session
++        from .safety.egress import is_local
++
++        vendor = split_spec(cfg.provider)[0]
++        if cfg.provider != args.provider or vendor not in {"ollama", "gemini", "openai"}:
++            return 2
++        if vendor == "ollama" and not is_local("provider", cfg.provider, cfg):
++            return 2
++        if (not is_local("decider", cfg.decider, cfg) and _vendor_has_key(cfg, cfg.decider)
++                and (vendor == "ollama" or _key_vendor(cfg.decider) != vendor)):
++            print("Ultron requires a local checker or one from the selected cloud provider.")
++            return 2
++        try:
++            session = Session()
++        except (ValueError, OSError):
++            return 2
++        try:
++            if not session.valid():
++                return 130
++            args.ultron_link = session
++            print("Ultron Computer Control", flush=True)
++            print("Task:", repr(args.text), flush=True)
++            print("Screen planner:", cfg.provider, "Checker:", cfg.decider, flush=True)
++            return _run_checked(args, cfg)
++        finally:
++            session.close()
++    return _run_checked(args, cfg)
++
++
++def _run_checked(args, cfg) -> int:
+     # A blank path is falsy below and would quietly fall back to the mic or --text.
+     if args.voice_file is not None and not args.voice_file.strip():
+         print("error: --voice-file requires a nonblank WAV path", file=sys.stderr)
+@@ -1257,7 +1319,14 @@ def cmd_run(args) -> int:
+         return 2
+     if args.live:
+         cfg.dry_run = False
+-        if not args.yes_live:
++        link = getattr(args, "ultron_link", None)
++        if link and link.session_consent():
++            print("Ultron session access active. Esc twice stops control. Review sensitive actions here.")
++            if not link.valid():
++                return 130
++        elif not args.yes_live:
++            if link and not link.valid():
++                return 130
+             print("LIVE mode moves your mouse and types on this computer. Esc twice stops it.")
+             from .safety.terminal import ask_line
+ 
+@@ -1270,8 +1339,12 @@ def cmd_run(args) -> int:
+                 print(f"aborted: could not clear the keys typed before the prompt ({exc})")
+                 return 2
+             if answer.strip() != "live":
++                if getattr(args, "ultron_link", None):
++                    args.ultron_link.report("declined")
+                 print("aborted")
+                 return 2
++            if getattr(args, "ultron_link", None) and not args.ultron_link.valid():
++                return 130
+     from .safety.acting import AgentActing
+ 
+     try:
+@@ -1485,6 +1558,7 @@ def build_parser() -> argparse.ArgumentParser:
+     mode = r.add_mutually_exclusive_group()
+     mode.add_argument("--dry-run", action="store_true", default=True, help="print commands, inject nothing (default)")
+     mode.add_argument("--live", action="store_true", help="inject real input")
++    r.add_argument("--ultron-session", action="store_true", help=argparse.SUPPRESS)
+     r.add_argument("--yes-live", action="store_true", help="skip the interactive live-mode confirmation")
+     r.add_argument("--max-turns", type=int, help="turn limit (default: 10 with --live, 6 in dry-run)")
+     r.add_argument("--fps", type=float)
 diff --git a/tests/test_windows_input.py b/tests/test_windows_input.py
 index b2aa6c8..9fc0185 100644
 --- a/tests/test_windows_input.py
@@ -496,3 +618,150 @@ index 0000000..0230fb8
 +    monkeypatch.setattr(guard.Editor, "capture", lambda h: Mock(read=lambda: ("", 0)))
 +    with pytest.raises(guard.UnsafeEditor):
 +        guard.target_editor(True)
+diff --git a/src/freefall/ultron_session.py b/src/freefall/ultron_session.py
+new file mode 100644
+index 0000000..06cbf74
+--- /dev/null
++++ b/src/freefall/ultron_session.py
+@@ -0,0 +1,53 @@
++"""Windows CLI only. A live Ultron session can report state and be stopped.
++
++No task, key, screen data or approval flows through this mapping.
++"""
++import mmap
++import os
++import re
++import struct
++import threading
++import time
++
++
++class Session:
++    def __init__(self):
++        token = os.environ.pop("ULTRON_CONTROL_V1", "")
++        if not re.fullmatch("[a-f0-9]{48}", token):
++            raise ValueError("invalid session")
++        self.page = mmap.mmap(-1, 64, tagname="Local\\UltronControl_" + token)
++        self.finished = threading.Event()
++
++    def valid(self):
++        stamp = struct.unpack("<Q", self.page[:8])[0]
++        return self.page[8] == 0 and 0 <= time.perf_counter_ns() - stamp < 5_000_000_000
++
++    def report(self, state):
++        self.page[16:48] = state.encode("ascii")[:31].ljust(32, b"\0")
++
++    def session_consent(self):
++        """A fresh response from the Ultron UI owner, never an action confirmation."""
++        self.page[9] = 0
++        self.report("consent")
++        deadline = time.monotonic() + 3
++        while self.valid() and time.monotonic() < deadline:
++            decision = self.page[9]
++            if decision:
++                return decision == 1
++            time.sleep(.02)
++        return False
++
++    def watch(self, stop):
++        def monitor():
++            while not self.finished.wait(.04):
++                if not self.valid():
++                    stop()
++                    return
++        self.monitor = threading.Thread(target=monitor, daemon=True, name="UltronStop")
++        self.monitor.start()
++
++    def close(self):
++        self.finished.set()
++        if hasattr(self, "monitor"):
++            self.monitor.join()
++        self.page.close()
+diff --git a/tests/test_ultron_session.py b/tests/test_ultron_session.py
+new file mode 100644
+index 0000000..112f55f
+--- /dev/null
++++ b/tests/test_ultron_session.py
+@@ -0,0 +1,82 @@
++"""No desktop, input, hooks or provider. Stop before entering the live loop."""
++from types import SimpleNamespace
++from unittest.mock import Mock
++
++import pytest
++
++from freefall import cli, ultron_session
++
++
++@pytest.fixture
++def simulate(monkeypatch):
++    session = Mock()
++    session.session_consent.return_value = False
++    monkeypatch.setattr(ultron_session, "Session", lambda: session)
++    cfg = SimpleNamespace(provider="ollama:qwen3.5:4b", decider="local", confirmations=True, risk_check="mutating")
++    monkeypatch.setattr(cli, "_config_from_args", lambda _: cfg)
++    from freefall.safety import egress, terminal
++    monkeypatch.setattr(egress, "is_local", lambda *args: True)
++    monkeypatch.setattr(cli.sys, "stdin", Mock(isatty=lambda: True))
++    monkeypatch.setattr(cli.sys, "platform", "win32")
++    prompt = Mock(return_value="no")
++    monkeypatch.setattr(terminal, "ask_line", prompt)
++    monkeypatch.setattr(cli, "_run_async", Mock(side_effect=AssertionError("unexpected executor start")))
++
++    def run(*extra):
++        args = cli.build_parser().parse_args(["run", "--text=test", "--provider", cfg.provider,
++                                              "--live", "--ultron-session", *extra])
++        return cli.cmd_run(args)
++    return session, prompt, run, cfg
++
++
++@pytest.mark.parametrize("flag", ["--no-tap", "--no-confirm", "--yes-live"])
++def test_refuse_missing_safeguards(simulate, flag):
++    session, prompt, run, _ = simulate
++    assert run(flag) == 2
++    prompt.assert_not_called()
++    session.report.assert_not_called()
++
++
++def test_declined(simulate):
++    session, prompt, run, _ = simulate
++    assert run() == 2
++    prompt.assert_called_once()
++    session.report.assert_called_with("declined")
++    session.close.assert_called_once()
++
++
++def test_cancel_during_consent(simulate):
++    session, prompt, run, _ = simulate
++    session.valid.side_effect = [True, True, False]
++    prompt.return_value = "live"
++    assert run() == 130
++    session.close.assert_called_once()
++
++
++def test_require_confirmations(simulate):
++    _, prompt, run, cfg = simulate
++    cfg.confirmations = False
++    assert run() == 2
++    prompt.assert_not_called()
++
++
++def test_ui_grant_keeps_gate_and_monitor(simulate, monkeypatch):
++    session, prompt, run, _ = simulate
++    session.session_consent.return_value = True
++
++    async def inspect_flags(args, cfg):
++        assert cfg.confirmations and cfg.risk_check == "mutating"
++        assert not (args.no_confirm or args.no_tap or args.yes_live)
++        return 0
++
++    monkeypatch.setattr(cli, "_run_async", inspect_flags)
++    assert run() == 0
++    prompt.assert_not_called()
++
++
++def test_stale_ui_consent_cannot_start(simulate):
++    session, prompt, run, _ = simulate
++    session.session_consent.return_value = True
++    session.valid.side_effect = [True, False]
++    assert run() == 130
++    prompt.assert_not_called()
