@@ -1,0 +1,185 @@
+==========================================================================
+  U.L.T.R.O.N.  -  ALL COMMANDS, GESTURES & SHORTCUTS
+==========================================================================
+
+--------------------------------------------------------------------------
+ 1. START / SETUP  (run in a terminal)
+--------------------------------------------------------------------------
+  cd D:\Jarvis_agent
+  C:\Python313\python.exe ultron.py            -> start ULTRON (shows errors)
+  run_ultron.bat                               -> start ULTRON, no terminal
+
+  C:\Python313\python.exe -m pip install -r requirements.txt   -> install all packages
+  C:\Python313\python.exe -m pip install pywebview             -> if the window won't open
+
+  Ollama starts by itself in the background. Logs:
+    logs\ultron.log           (ULTRON activity)
+    logs\ollama_serve.log     (Ollama server)
+
+--------------------------------------------------------------------------
+ 2. CHAT / VOICE COMMANDS  (type in the command bar, or say them)
+--------------------------------------------------------------------------
+  Instant commands (no AI needed):
+
+  search <anything>              -> Google search
+  google <anything>              -> Google search
+  look up <anything>             -> Google search
+  search <anything> on youtube   -> YouTube search
+  play <song/video>              -> YouTube results
+  youtube <anything>             -> YouTube results
+  open youtube | chatgpt | google | gmail | github | whatsapp | instagram
+       linkedin | maps | spotify | netflix | stackoverflow | wikipedia
+       twitter | x | reddit | amazon | drive | calendar | claude
+                                 -> opens that website
+  open <any domain>              -> e.g. "open docs.python.org"
+  open notepad | calculator | paint | cmd | terminal | powershell
+       explorer | settings | task manager | vs code | word | excel
+       powerpoint | camera | snipping tool
+                                 -> launches the app
+  ask chatgpt <question>         -> opens ChatGPT with your question
+  wiki <topic>                   -> reads the Wikipedia summary aloud
+  time  /  what's the time       -> tells the time
+  date  /  what's the date       -> tells the date
+  volume up | volume down | mute -> system volume
+  screenshot                     -> saves to output\screenshots\
+  pull <model>                   -> downloads an Ollama model and uses it
+                                    e.g. "pull gemma4:e2b-it-qat"
+  stop                           -> stop talking
+  clear chat  /  new chat        -> forget the conversation
+
+  Anything else goes to your Ollama model, e.g.
+    "explain RSA like I'm five"
+    "find me a good biryani place in Noida"     (it opens a search itself)
+    "open the github page for pytorch"
+
+--------------------------------------------------------------------------
+ 3. VOICE
+--------------------------------------------------------------------------
+  MIC button / Ctrl+Space / open palm  -> speak one command
+  Wake word (switches, right column):
+    "Ultron, <command>"                -> e.g. "Ultron, play lofi beats"
+    "Ultron"  (pause)                  -> replies "Yes, sir?" then listens
+
+--------------------------------------------------------------------------
+ 4. HAND GESTURES  (HAND GESTURES on - hold each ~0.6 s)
+--------------------------------------------------------------------------
+  One finger up          -> ChatGPT
+  Two fingers (V)        -> YouTube
+  Three fingers          -> Browser homepage
+  Open palm (5 fingers)  -> start voice command
+  Fist                   -> stop talking / cancel
+  Thumbs up              -> volume up
+  Thumbs down            -> volume down
+  Rock (index + pinky)   -> air mouse ON / OFF
+
+  ORB CONTROL:
+  Pinch (thumb + index) and move hand     -> spin the orb
+  Pinch with BOTH hands, spread / close   -> zoom in / out
+
+  AIR MOUSE (after the rock gesture):
+  Move index finger                -> move the cursor
+  Pinch thumb + index              -> left click
+  Pinch thumb + middle finger      -> right click
+  Rock gesture again               -> exit air mouse
+
+  Change gesture actions in jarvis_config.json -> "gestures" -> "actions".
+
+--------------------------------------------------------------------------
+ 5. KEYBOARD & MOUSE  (in the ULTRON window)
+--------------------------------------------------------------------------
+  Ctrl+Space      -> talk (push-to-talk)
+  Esc             -> stop everything
+  / or Enter      -> jump to the command bar
+  G               -> hand gestures on/off
+  R               -> reset orb view
+  + / -           -> zoom in / out
+  Mouse drag      -> spin the orb
+  Mouse scroll    -> zoom
+
+--------------------------------------------------------------------------
+ 6. SETTINGS  (Setup tab, left panel; on/off switches are in the right column)
+--------------------------------------------------------------------------
+  Hand gestures | Air mouse | Wake word | Spoken replies
+  Ollama model | Voice
+
+  More options in jarvis_config.json, for example:
+    "user_title": "sir"               -> what Ultron calls you
+    "speech" -> "language": "en-IN"   -> speech recognition language
+    "brain"  -> "model": ""           -> "" = auto-pick best model
+ 
+--------------------------------------------------------------------------
+ 7. MEMORY, REMINDERS, SCREEN & ROUTINES
+--------------------------------------------------------------------------
+  remember that <fact>                  -> persist a fact across restarts
+  list memories / what do you remember  -> saved facts and IDs
+  forget memory <id>                    -> delete a saved fact
+  remind me in 20 minutes to stretch    -> persistent reminder
+  set a timer for 1 hour 20 minutes     -> persistent timer
+  list reminders / list timers          -> pending reminders and timers
+  cancel reminder <id> / cancel timer <id>
+  analyze screen                       -> explain a requested screenshot
+  analyze screen: <question>            -> ask about the captured screen
+  what's on my screen? / explain this error
+  list routines                        -> list custom routines
+  run coding mode / run routine <name>  -> run saved steps
+
+  PERSONAL: edit/delete memories, create/cancel reminders, save/edit/run/delete
+  routines. Example steps (one per line):
+    app:vs code
+    open:https://github.com
+    timer:25 minutes
+
+  SETUP -> Microphone & speech: input selector, live meter, threshold,
+  recognition language. Google voice and wake-word checks still need internet.
+  SETUP -> Screen understanding: vision-model selector and Explain my screen.
+  Switch to the target window during the three-second capture delay.
+  Images go to the configured Ollama server and are not saved.
+  Timers alert while Ultron is open; missed reminders fire next launch.
+  Personal data and recent chat history: data/ultron.sqlite3 (git-ignored).
+
+--------------------------------------------------------------------------
+ 8. AGENT TOOLS, DOCUMENTS, OFFLINE VOICE & RECURRING ROUTINES
+--------------------------------------------------------------------------
+  index D:/Notes                       -> index selected text/PDF/source files
+  list documents                       -> show indexed files
+  Ask: "What do my indexed documents say about <topic>?"
+  Ask: "Research <topic> using the web and cite sources."
+  Ask: "Read https://docs.python.org/3/ and summarize it."
+  search <query>                       -> still opens the browser instantly
+
+  PERSONAL -> Documents: index/remove sources. Re-index after editing files.
+  Up to 200 files/request, 5 MB/file; scanned PDFs need OCR.
+  The model receives retrieved passages, never arbitrary filesystem access.
+
+  SETUP -> Microphone & speech -> Offline Whisper -> Apply.
+  The base speech model is installed on this PC. Voice capture and existing
+  wake-word transcription run locally in Whisper mode. Select Windows/SAPI
+  voice too if you want offline speech output.
+
+  schedule routine coding mode every 1 hour
+  schedule routine coding mode daily at 09:00
+  schedule routine coding mode cron 0 9 * * 1-5
+  list schedules
+  pause schedule 1 / resume schedule 1 / delete schedule 1
+  PERSONAL -> Routines also has a recurring schedule form and last-run status.
+  Ultron must remain open. Missed runs coalesce; a claimed run is not replayed.
+
+  The HUD shows the latest tool status; Activity shows results and failures.
+
+--------------------------------------------------------------------------
+ 9. INSTALLED APP VOICE LAUNCHER
+--------------------------------------------------------------------------
+  Ultron, open Brave / open Google / launch Codex / open Claude
+  Ultron, can you open Camera for me?
+  Ultron, open Brave and Calculator
+  Ultron, Brave kholo / Claude khol do
+  list apps / refresh apps
+
+  Apps tab: search detected apps and click Launch.
+  Apps -> Manage -> Voice aliases: e.g. "work browser" -> Brave.
+  Apps -> Manage -> Add an unlisted app: existing executable/shortcut path.
+  Google means Chrome; say "open Google website" for the website.
+  Claude means the desktop app; say "open Claude website" for the website.
+  Opening Camera releases gesture tracking's webcam. Re-enable gestures later.
+  Ambiguous app names require the full name; unknown names are not guessed.
+==========================================================================

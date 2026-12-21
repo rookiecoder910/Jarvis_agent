@@ -1,0 +1,421 @@
+"""
+Jarvis voice — text-to-speech out, speech-to-text in.
+
+Speaking
+--------
+Primary engine: Microsoft Edge neural TTS (package `edge-tts`). Default voice
+for ULTRON is en-US-ChristopherNeural with a lowered pitch (deep, calm,
+American); en-GB-RyanNeural is the JARVIS-style alternative. Audio is played with pygame. Sentences are synthesised one
+ahead of playback, so streamed replies from the brain start talking after the
+first sentence instead of after the whole answer.
+
+Fallback engine: Windows SAPI voices via pyttsx3 (fully offline). It prefers
+"Microsoft George" (en-GB male) if installed, then any en-GB voice, then
+"David", then whatever exists.
+
+Listening
+---------
+Audio comes from the shared MicHub, is downsampled to 16 kHz and sent to the
+SpeechRecognition Google Web Speech endpoint (free, needs internet).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import queue
+import re
+import tempfile
+import threading
+import time
+import uuid
+from typing import Callable, Optional
+
+import numpy as np
+
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+
+EDGE_VOICES = [
+    ("en-US-ChristopherNeural", "Christopher — deep American (ULTRON)"),
+    ("en-GB-RyanNeural",    "Ryan — British male (JARVIS)"),
+    ("en-GB-ThomasNeural",  "Thomas — British male"),
+    ("en-GB-SoniaNeural",   "Sonia — British female (FRIDAY-ish)"),
+    ("en-US-GuyNeural",     "Guy — American male"),
+    ("en-AU-WilliamNeural", "William — Australian male"),
+    ("en-IN-PrabhatNeural", "Prabhat — Indian male"),
+    ("en-IN-NeerjaNeural",  "Neerja — Indian female"),
+]
+
+
+def clean_for_speech(text: str) -> str:
+    """Strip markdown/code/URLs so the voice doesn't read symbols aloud."""
+    text = re.sub(r"```.*?```", " (code shown on screen) ", text, flags=re.S)
+    text = re.sub(r"`([^`]*)`", r"\1", text)
+    text = re.sub(r"https?://\S+", "the link", text)
+    text = re.sub(r"[*_#>|~]+", "", text)
+    text = re.sub(r"^\s*[-•]\s+", "", text, flags=re.M)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
+
+
+# ══════════════════════════════════════════════════════════════════
+#  Speaker
+# ══════════════════════════════════════════════════════════════════
+
+class Speaker:
+    """
+    Two-stage pipeline:  text queue → synth thread → play queue → player thread
+    stop() cancels everything queued and cuts the current sentence.
+    """
+
+    def __init__(self, config, on_state: Optional[Callable[[bool], None]] = None,
+                 log: Optional[Callable[[str, str], None]] = None,
+                 on_level: Optional[Callable[[float], None]] = None):
+        self.cfg = config
+        self.on_level = on_level        # 0..1 loudness while speaking (drives the orb)
+        self.on_state = on_state or (lambda s: None)
+        self.log = log or (lambda m, t="dim": print(m))
+        self._text_q: queue.Queue = queue.Queue()
+        self._play_q: queue.Queue = queue.Queue(maxsize=4)
+        self._gen = 0                    # bumped on stop(); stale items dropped
+        self._interrupt = threading.Event()
+        self.speaking = threading.Event()
+        self._pending = 0
+        self._pending_lock = threading.Lock()
+        self._tmpdir = os.path.join(tempfile.gettempdir(), "jarvis_tts")
+        os.makedirs(self._tmpdir, exist_ok=True)
+
+        self._edge_ok = self._check_edge()
+        self._pygame_ok = self._init_pygame()
+        self._sapi = None                # created lazily inside player thread
+        self._sapi_failed = False
+        self._edge_down_until = 0.0
+
+        threading.Thread(target=self._synth_loop, daemon=True, name="TTS-synth").start()
+        threading.Thread(target=self._play_loop, daemon=True, name="TTS-play").start()
+
+    # ── capability checks ────────────────────────────────────────
+    @staticmethod
+    def _check_edge() -> bool:
+        try:
+            import edge_tts  # noqa: F401
+            return True
+        except Exception:
+            return False
+
+    def _init_pygame(self) -> bool:
+        try:
+            import pygame
+            pygame.mixer.init()
+            return True
+        except Exception as e:
+            self.log(f"pygame audio unavailable ({e}) — using offline voice", "orange")
+            return False
+
+    @property
+    def engine_name(self) -> str:
+        if self.cfg.get("voice", "engine") == "edge" and self._edge_ok and self._pygame_ok:
+            return f"Neural · {self.cfg.get('voice', 'edge_voice')}"
+        return "Offline SAPI"
+
+    # ── public API ───────────────────────────────────────────────
+    def say(self, text: str) -> None:
+        text = clean_for_speech(text)
+        if not text:
+            return
+        with self._pending_lock:
+            self._pending += 1
+        self._set_speaking(True)
+        self._text_q.put((self._gen, text))
+
+    def stop(self) -> None:
+        self._gen += 1
+        self._interrupt.set()
+        for q in (self._text_q, self._play_q):
+            try:
+                while True:
+                    q.get_nowait()
+            except queue.Empty:
+                pass
+        with self._pending_lock:
+            self._pending = 0
+        try:
+            import pygame
+            if self._pygame_ok:
+                pygame.mixer.music.stop()
+                pygame.mixer.stop()
+        except Exception:
+            pass
+        try:
+            if self._sapi is not None:
+                self._sapi.stop()
+        except Exception:
+            pass
+        self._set_speaking(False)
+
+    def is_busy(self) -> bool:
+        return self.speaking.is_set()
+
+    # ── internals ────────────────────────────────────────────────
+    def _set_speaking(self, on: bool) -> None:
+        if on and not self.speaking.is_set():
+            self.speaking.set()
+            self.on_state(True)
+        elif not on and self.speaking.is_set():
+            self.speaking.clear()
+            self.on_state(False)
+
+    def _done_one(self) -> None:
+        with self._pending_lock:
+            self._pending = max(0, self._pending - 1)
+            idle = self._pending == 0
+        if idle:
+            self._set_speaking(False)
+
+    def _use_edge(self) -> bool:
+        return (self.cfg.get("voice", "engine") == "edge"
+                and self._edge_ok and self._pygame_ok
+                and time.time() >= self._edge_down_until)
+
+    def _synth_loop(self) -> None:
+        loop = asyncio.new_event_loop()
+        while True:
+            gen, text = self._text_q.get()
+            if gen != self._gen:
+                continue
+            item = ("sapi", text)
+            if self._use_edge():
+                path = self._edge_synth(loop, text)
+                if path:
+                    item = ("file", path)
+                elif not self.cfg.get("voice", "fallback_to_sapi", True):
+                    self._done_one()
+                    continue
+            if gen != self._gen:
+                if item[0] == "file":
+                    self._safe_remove(item[1])
+                continue
+            self._play_q.put((gen, item))
+
+    def _edge_synth(self, loop, text: str) -> Optional[str]:
+        import edge_tts
+        v = self.cfg.get("voice")
+        path = os.path.join(self._tmpdir, f"{uuid.uuid4().hex}.mp3")
+        try:
+            comm = edge_tts.Communicate(text, v.get("edge_voice", "en-GB-RyanNeural"),
+                                        rate=v.get("rate", "+0%"),
+                                        pitch=v.get("pitch", "+0Hz"),
+                                        volume=v.get("volume", "+0%"))
+            loop.run_until_complete(asyncio.wait_for(comm.save(path), timeout=20))
+            if os.path.getsize(path) > 0:
+                return path
+        except Exception as e:
+            self._edge_down_until = time.time() + 60   # retry neural voice in a minute
+            self.log(f"Neural voice unreachable ({type(e).__name__}) — "
+                     "offline voice for the next minute", "orange")
+        self._safe_remove(path)
+        return None
+
+    def _play_loop(self) -> None:
+        while True:
+            gen, (kind, payload) = self._play_q.get()
+            if gen != self._gen:
+                if kind == "file":
+                    self._safe_remove(payload)
+                continue
+            self._interrupt.clear()
+            try:
+                if kind == "file":
+                    self._play_file(payload)
+                else:
+                    self._sapi_say(payload)
+            except Exception as e:
+                self.log(f"Voice playback error: {e}", "red")
+            finally:
+                if kind == "file":
+                    self._safe_remove(payload)
+                if gen == self._gen:
+                    self._done_one()
+
+    def _play_file(self, path: str) -> None:
+        import pygame
+        if self.on_level is not None:
+            try:
+                self._play_with_envelope(pygame, path)
+                return
+            except Exception:
+                pass                     # fall back to plain streaming playback
+        pygame.mixer.music.load(path)
+        pygame.mixer.music.play()
+        while pygame.mixer.music.get_busy():
+            if self._interrupt.is_set():
+                pygame.mixer.music.stop()
+                break
+            time.sleep(0.03)
+        try:
+            pygame.mixer.music.unload()
+        except Exception:
+            pass
+
+    def _play_with_envelope(self, pygame, path: str) -> None:
+        """Play via mixer.Sound so we know the loudness of every 30 ms frame."""
+        snd = pygame.mixer.Sound(path)
+        arr = pygame.sndarray.array(snd).astype(np.float32)
+        if arr.ndim == 2:
+            arr = arr.mean(axis=1)
+        freq = (pygame.mixer.get_init() or (44100,))[0]
+        hop = max(1, int(freq * 0.03))
+        n = len(arr) // hop
+        env = np.sqrt(np.mean(arr[: n * hop].reshape(n, hop) ** 2, axis=1)) if n else np.zeros(1)
+        env = np.clip(env / max(float(np.percentile(env, 95)), 1e-6), 0, 1) if n else env
+        ch = snd.play()
+        t0 = time.time()
+        while ch is not None and ch.get_busy():
+            if self._interrupt.is_set():
+                ch.stop()
+                break
+            i = int((time.time() - t0) / 0.03)
+            if 0 <= i < len(env):
+                self.on_level(float(env[i]))
+            time.sleep(0.03)
+        self.on_level(0.0)
+
+    def _sapi_say(self, text: str) -> None:
+        if self._sapi_failed:
+            self.log(f"(voice unavailable) {text}", "dim")
+            return
+        if self._sapi is None:
+            try:
+                import pyttsx3
+                eng = pyttsx3.init()
+                self._pick_sapi_voice(eng)
+                eng.setProperty("rate", int(self.cfg.get("voice", "sapi_rate", 178)))
+                self._sapi = eng
+            except Exception as e:
+                self._sapi_failed = True
+                self.log(f"Offline voice unavailable: {e}", "red")
+                return
+        self._sapi.say(text)
+        self._sapi.runAndWait()
+
+    def _pick_sapi_voice(self, eng) -> None:
+        voices = eng.getProperty("voices") or []
+        hint = (self.cfg.get("voice", "sapi_voice_hint") or "").lower()
+
+        def score(v) -> int:
+            name = (getattr(v, "name", "") or "").lower()
+            vid = (getattr(v, "id", "") or "").lower()
+            langs = " ".join(str(x) for x in (getattr(v, "languages", []) or [])).lower()
+            s = 0
+            if hint and hint in name:
+                s += 100
+            if "en-gb" in vid or "en_gb" in vid or "en-gb" in langs or "uk" in name:
+                s += 40
+            if any(m in name for m in ("george", "ryan", "david", "mark", "male")):
+                s += 20
+            if "english" in name or "en" in vid:
+                s += 5
+            return s
+
+        if voices:
+            best = max(voices, key=score)
+            eng.setProperty("voice", best.id)
+            self.log(f"Offline voice: {getattr(best, 'name', best.id)}", "dim")
+
+    def _safe_remove(self, path: str) -> None:
+        for _ in range(3):
+            try:
+                if os.path.exists(path):
+                    os.remove(path)
+                return
+            except OSError:
+                time.sleep(0.05)
+
+
+# ══════════════════════════════════════════════════════════════════
+#  Speech recognition
+# ══════════════════════════════════════════════════════════════════
+
+def stt_available(options=None) -> bool:
+    try:
+        if (options or {}).get("engine") == "whisper":
+            import importlib.util
+            return importlib.util.find_spec("faster_whisper") is not None
+        import speech_recognition  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+_whisper_lock = threading.Lock()
+_whisper_model = None
+_whisper_key = None
+
+
+def load_whisper(options=None, local_only=True):
+    """Use CPU int8 by default, sharing one model between wake and voice capture."""
+    global _whisper_model, _whisper_key
+    from faster_whisper import WhisperModel
+    options = options or {}
+    key = (options.get("whisper_model", "base"), options.get("whisper_device", "cpu"))
+    if _whisper_model is None or _whisper_key != key:
+        _whisper_model = WhisperModel(key[0], device=key[1], compute_type="int8", cpu_threads=4,
+                                      local_files_only=local_only)
+        _whisper_key = key
+    return _whisper_model
+
+
+def transcribe(audio: np.ndarray, sample_rate: int, language: str = "en-IN", options=None) -> Optional[str]:
+    """float32 mono → text; offline Whisper never silently calls a cloud service."""
+    target = 16000
+    if sample_rate != target:
+        try:
+            from math import gcd
+            from scipy.signal import resample_poly
+            g = gcd(target, sample_rate)
+            audio = resample_poly(audio, target // g, sample_rate // g)
+            sample_rate = target
+        except Exception:
+            if (options or {}).get("engine") == "whisper":
+                raise RuntimeError("Could not resample audio for offline recognition.")
+    if (options or {}).get("engine") == "whisper":
+        try:
+            with _whisper_lock:
+                model = load_whisper(options)
+                # Indian English speakers also dictate Hindi and mixed commands.
+                # Leave persisted settings and English-only models unchanged.
+                bilingual = (language.lower() == "en-in" and
+                             getattr(getattr(model, "model", None), "is_multilingual", False) is True)
+                samples = np.asarray(audio, dtype=np.float32).ravel()
+                decode = dict(
+                    beam_size=5,
+                    hotwords=", ".join(filter(None, [str(options.get("wake_word") or "ultron"),
+                                                    str(options.get("hotwords", ""))])),
+                    condition_on_previous_text=False, vad_filter=True,
+                    vad_parameters={"min_speech_duration_ms": 100, "speech_pad_ms": 300},
+                )
+                segments, info = model.transcribe(samples, language=None if bilingual else language.split("-")[0], **decode)
+                if bilingual and info.language not in ("en", "hi"):
+                    segments, _ = model.transcribe(samples, language="en", **decode)
+                # Drop segments Whisper itself rates as non-speech or low-confidence;
+                # on background noise it otherwise invents words (often the hotwords).
+                def confident(seg):
+                    scores = [getattr(seg, k, None) for k in ("no_speech_prob", "avg_logprob", "compression_ratio")]
+                    if not all(isinstance(v, (int, float)) for v in scores):
+                        return True
+                    return scores[0] < 0.6 and scores[1] > -1.0 and scores[2] < 2.4
+                kept = [s.text.strip() for s in segments if confident(s)]
+                return " ".join(kept).strip() or None
+        except Exception as e:
+            raise RuntimeError(f"Offline recognition failed: {e}. Download the Whisper model first or select Google in Systems.") from e
+    import speech_recognition as sr
+    pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+    data = sr.AudioData(pcm, sample_rate, 2)
+    rec = sr.Recognizer()
+    rec.operation_timeout = 12
+    try:
+        return rec.recognize_google(data, language=language)
+    except sr.UnknownValueError:
+        return None
+    except sr.RequestError as e:
+        raise RuntimeError(f"Speech service unreachable: {e}") from e

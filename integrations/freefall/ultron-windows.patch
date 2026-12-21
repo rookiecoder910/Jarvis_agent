@@ -1,0 +1,498 @@
+diff --git a/src/freefall/act/windows.py b/src/freefall/act/windows.py
+index 94e0db7..8d5f527 100644
+--- a/src/freefall/act/windows.py
++++ b/src/freefall/act/windows.py
+@@ -7,6 +7,7 @@ tell agent input from real user input, like kCGEventSourceUserData on macOS.
+ from __future__ import annotations
+ 
+ import ctypes
++import os
+ import time
+ from ctypes import wintypes
+ 
+@@ -182,8 +183,23 @@ BUTTON_DOWN = {"left": MOUSEEVENTF_LEFTDOWN, "right": MOUSEEVENTF_RIGHTDOWN, "mi
+ BUTTON_UP = {"left": MOUSEEVENTF_LEFTUP, "right": MOUSEEVENTF_RIGHTUP, "middle": MOUSEEVENTF_MIDDLEUP}
+ 
+ 
++def _ultron_channel():
++    """Optional per-launch Windows shared memory. No input or control channel."""
++    token = os.environ.pop("ULTRON_FREEFALL_HALO_V1", "")
++    if len(token) != 48 or any(c not in "0123456789abcdef" for c in token):
++        return None
++    try:
++        import mmap
++
++        return mmap.mmap(-1, 32, tagname="Local\\UltronHalo_" + token)
++    except OSError:
++        return None
++
++
+ class WindowsBackend:
+     name = "sendinput"
++    _halo = None
++    _last_down = 0
+     # The longest `type` line it takes: one character per TYPE_GAP_S makes
+     # 1,000 characters about 15 s, the Windows client's limit
+     # (server/dispatch.py WINDOWS_DRIVE_TYPE_CHARS). Executor refuses longer.
+@@ -194,6 +210,22 @@ class WindowsBackend:
+         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+         self._user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+         self._user32.SendInput.restype = wintypes.UINT
++        self._halo = _ultron_channel()
++
++    def _notify_ultron(self, e: OSEvent) -> None:
++        # Only report posted positions, never sample the manual cursor.
++        if self._halo is None or e.x is None or e.y is None:
++            return
++        try:
++            import struct
++
++            stamp = time.perf_counter_ns()
++            if e.kind == "mouse_down":
++                self._last_down = stamp
++            self._halo[:] = struct.pack("<QiiQQ", stamp, round(e.x), round(e.y), self._last_down, stamp)
++        except Exception:
++            # Never turn a posted action into a failure or trigger a retry.
++            self._halo = None
+ 
+     def _dispatch(self, inputs: list[INPUT]) -> None:
+         if not inputs:
+@@ -255,6 +287,8 @@ class WindowsBackend:
+                 if e.dx:
+                     inputs.append(_mouse_input(MOUSEEVENTF_HWHEEL, data=-e.dx * WHEEL_DELTA))
+             self._dispatch(inputs)
++            if self._halo is not None:
++                self._notify_ultron(e)
+             return
+         if e.kind in {"key_down", "key_up"}:
+             vk = VK_NAMES.get(e.key or "")  # already canonicalized by the parser
+diff --git a/src/freefall/cli.py b/src/freefall/cli.py
+index 590291d..25cc441 100644
+--- a/src/freefall/cli.py
++++ b/src/freefall/cli.py
+@@ -945,7 +945,15 @@ async def _run_async(args, cfg: Config) -> int:
+         return 2
+     killswitch = KillSwitch()
+     exec_backend = make_input_backend(live)
+-    executor = Executor(exec_backend, clock, killswitch, live=live)
++    typing_mode = os.environ.pop("ULTRON_VERIFIED_TYPING_V1", "") if live and sys.platform == "win32" else ""
++    if typing_mode in ("native", "blank-notepad"):
++        from .act.ultron_typing import VerifiedExecutor
++
++        executor = VerifiedExecutor(exec_backend, clock, killswitch, live=True)
++        executor.blank_notepad = typing_mode == "blank-notepad"
++        terminal_confirm = executor.wrap_confirmation(terminal_confirm)
++    else:
++        executor = Executor(exec_backend, clock, killswitch, live=live)
+     call_soon = asyncio.get_running_loop().call_soon_threadsafe
+ 
+     def capture_lost() -> None:
+diff --git a/tests/test_windows_input.py b/tests/test_windows_input.py
+index b2aa6c8..9fc0185 100644
+--- a/tests/test_windows_input.py
++++ b/tests/test_windows_input.py
+@@ -368,3 +368,39 @@ def test_unicode_newlines_and_tabs_use_virtual_keys(monkeypatch):
+     assert dispatched[7].ki.wVk == W.VK_NAMES["tab"] and dispatched[7].ki.dwFlags == W.KEYEVENTF_KEYUP
+     assert dispatched[8].ki.wScan == ord("c") and dispatched[8].ki.dwFlags == W.KEYEVENTF_UNICODE
+     assert [d.ki.wScan for d in dispatched[10:]] == [0xD83D, 0xD83D, 0xDE00, 0xDE00]
++
++
++@windows_only
++def test_ultron_feedback_only_after_posted_coordinates(backend, monkeypatch):
++    import struct
++
++    from freefall.act import windows as w
++    from freefall.act.events import OSEvent
++
++    b, sent = backend
++    monkeypatch.delenv("ULTRON_FREEFALL_HALO_V1", raising=False)
++    assert w._ultron_channel() is None
++    monkeypatch.setattr(w, "time", SimpleNamespace(perf_counter_ns=lambda: 42))
++    page = b._halo = bytearray(32)
++    for kind in ("mouse_move", "mouse_drag", "scroll", "mouse_down", "mouse_up"):
++        page[:] = bytes(32)
++        b.post(OSEvent(kind, 10, 25, button="right"))
++        assert struct.unpack("<QiiQQ", page) == (42, 10, 25, 42 if kind in ("mouse_down", "mouse_up") else 0, 42)
++    page[:] = bytes(32)
++    b.post(OSEvent("mouse_down"))
++    b.post(OSEvent("mouse_up"))
++    b.post(OSEvent("key_down", key="a"))
++    assert page == bytes(32)
++
++    def fail(inputs):
++        raise OSError("dispatch failed")
++
++    b._dispatch = fail
++    with pytest.raises(OSError):
++        b.post(OSEvent("mouse_move", 99, 99))
++    assert page == bytes(32)
++    b._dispatch = sent.append
++    b._halo = bytes(32)  # simulate a broken channel
++    count = len(sent)
++    b.post(OSEvent("mouse_down", 22, 33))
++    assert len(sent) == count + 1 and b._halo is None
+diff --git a/src/freefall/act/ultron_typing.py b/src/freefall/act/ultron_typing.py
+new file mode 100644
+index 0000000..f0f597a
+--- /dev/null
++++ b/src/freefall/act/ultron_typing.py
+@@ -0,0 +1,208 @@
++"""Optional verified Win32 typing for Ultron's interactive live CLI sessions."""
++
++from __future__ import annotations
++
++import asyncio
++import ctypes
++import os
++import subprocess
++from dataclasses import dataclass
++
++import win32con as con
++import win32gui as gui
++import win32process
++
++from .events import OSEvent
++from .executor import Executor
++
++
++class UnsafeEditor(Exception):
++    pass
++
++
++def focus_handle():
++    from ctypes import wintypes as wt
++
++    class ThreadInfo(ctypes.Structure):
++        _fields_ = [("size", wt.DWORD), ("flags", wt.DWORD), ("active", wt.HWND),
++                    ("focus", wt.HWND), ("other", wt.HWND * 4), ("caret", wt.RECT)]
++
++    info = ThreadInfo()
++    info.size = ctypes.sizeof(info)
++    if not ctypes.windll.user32.GetGUIThreadInfo(0, ctypes.byref(info)):
++        raise UnsafeEditor("Cannot identify the focused control")
++    return info.focus
++
++
++@dataclass(frozen=True)
++class Editor:
++    root: int
++    hwnd: int
++    pid: int
++    kind: str
++
++    @classmethod
++    def capture(cls, hwnd):
++        if not hwnd:
++            raise UnsafeEditor("No focused editor")
++        return cls(gui.GetAncestor(hwnd, 2), hwnd, win32process.GetWindowThreadProcessId(hwnd)[1],
++                   gui.GetClassName(hwnd))
++
++    def validate(self):
++        if (self.kind.lower() not in {"edit", "richeditd2dpt", "richedit20w", "richedit50w"}
++                or not gui.IsWindow(self.hwnd) or Editor.capture(self.hwnd) != self
++                or not gui.IsWindowVisible(self.hwnd) or not gui.IsWindowEnabled(self.hwnd)
++                or gui.IsIconic(self.root)
++                or gui.GetWindowLong(self.hwnd, con.GWL_STYLE) & (con.ES_PASSWORD | con.ES_READONLY)):
++            raise UnsafeEditor("Editor unavailable, protected or unsupported")
++
++    def focused(self):
++        self.validate()
++        return gui.GetForegroundWindow() in (self.root, self.hwnd) and focus_handle() == self.hwnd
++
++    def read(self):
++        self.validate()
++
++        def message(code, w=0, l=0):
++            return gui.SendMessageTimeout(self.hwnd, code, w, l, con.SMTO_ABORTIFHUNG, 150)[1]
++
++        n = message(con.WM_GETTEXTLENGTH)
++        if not 0 <= n <= 32767:
++            raise UnsafeEditor("Editor too large for verified typing")
++        buf = ctypes.create_unicode_buffer(n + 1)
++        copied = message(con.WM_GETTEXT, n + 1, ctypes.addressof(buf))
++        sel = message(con.EM_GETSEL)
++        if copied != n or sel & 65535 != sel >> 16 or sel >> 16 > n:
++            raise UnsafeEditor("Selection or text changed")
++        return buf.value, sel & 65535
++
++    def restore(self):
++        if self.focused():
++            return
++        # Only numeric handles enter this fixed UI Automation call. Never pass text.
++        script = (
++            "Add-Type -AssemblyName UIAutomationClient; "
++            f"$e=[System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]{self.hwnd}); "
++            f"if($e.Current.ProcessId -eq {self.pid} -and !$e.Current.IsOffscreen){{$e.SetFocus()}}"
++        )
++        exe = os.path.join(os.environ["SystemRoot"], "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
++        subprocess.run([exe, "-NoProfile", "-NonInteractive", "-Command", script],
++                       creationflags=subprocess.CREATE_NO_WINDOW, timeout=6, check=True)
++
++
++def target_editor(blank_notepad):
++    if not blank_notepad:
++        return Editor.capture(focus_handle())
++    # An explicit blank Notepad task may start with the consent console in front.
++    candidates = []
++
++    def child(hwnd, _):
++        if gui.IsWindowVisible(hwnd) and gui.GetClassName(hwnd) in ("RichEditD2DPT", "Edit"):
++            editor = Editor.capture(hwnd)
++            if editor.read() == ("", 0):
++                candidates.append(editor)
++        return True
++
++    def window(hwnd, _):
++        if gui.IsWindowVisible(hwnd) and gui.GetClassName(hwnd) == "Notepad" and not gui.IsIconic(hwnd):
++            gui.EnumChildWindows(hwnd, child, None)
++        return True
++
++    gui.EnumWindows(window, None)
++    if len(candidates) != 1:
++        raise UnsafeEditor("Need exactly one visible blank Notepad editor")
++    return candidates[0]
++
++
++class VerifiedExecutor(Executor):
++    """Use the normal gate, command planner, stop checks and Windows input backend."""
++
++    blank_notepad = False
++
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        self.pending = None
++        self.attempts = set()
++
++    def wrap_confirmation(self, confirm):
++        async def guarded(cmd, verdict):
++            if cmd.verb != "type":
++                return await confirm(cmd, verdict)
++            self.pending = None
++            text = cmd.args["text"]
++            try:
++                editor = target_editor(self.blank_notepad)
++                snapshot = editor.read()
++                if (not text or not text.isprintable() or (editor, text) in self.attempts
++                        or (self.blank_notepad and snapshot != ("", 0))):
++                    raise UnsafeEditor("Duplicate, non-printable text or changed target")
++            except Exception:
++                print("Ultron blocked typing: duplicate or unverifiable editor/text.", flush=True)
++                return False
++            if not await confirm(cmd, verdict):
++                return False
++            self.pending = (cmd, editor, snapshot)
++            return True
++        return guarded
++
++    async def _post_events(self, res):
++        if res.command.verb != "type":
++            return await super()._post_events(res)
++        approval, self.pending = self.pending, None
++        res.events = []
++        if not approval or approval[0] is not res.command:
++            res.error = "Ultron requires an approved type command"
++            return
++        _, editor, snapshot = approval
++        text = res.command.args["text"]
++        count = self.user_event_count
++        before = count() if count else 0
++
++        def check_stop():
++            if self.killswitch.stopped or (count and count() != before):
++                raise UnsafeEditor("Typing interrupted")
++
++        def check_focus():
++            check_stop()
++            if not editor.focused():
++                raise UnsafeEditor("Editor lost focus")
++
++        try:
++            check_stop()
++            if self.held.keys or self.held.button or editor.read() != snapshot:
++                raise UnsafeEditor("Target changed or input held")
++            await asyncio.to_thread(editor.restore)
++            for _ in range(30):
++                check_stop()
++                if editor.focused():
++                    break
++                await asyncio.sleep(.05)
++            check_focus()
++            initial, pos = snapshot
++            encoded = initial.encode("utf-16-le")
++            left, right = encoded[:pos*2].decode("utf-16-le"), encoded[pos*2:].decode("utf-16-le")
++            # Reserve before dispatch. An uncertain or partial write must not be replayed.
++            self.attempts.add((editor, text))
++            for index, ch in enumerate(text):
++                if index:
++                    await asyncio.sleep(.12)
++                check_focus()
++                if editor.read() != (left + right, pos):
++                    raise UnsafeEditor("Editor changed before typing")
++                check_focus()
++                event = OSEvent("unicode", text=ch)
++                self.backend.post(event)
++                res.events.append(event)
++                left += ch
++                pos += len(ch.encode("utf-16-le")) // 2
++                for _ in range(40):
++                    await asyncio.sleep(.025)
++                    check_focus()
++                    if editor.read() == (left + right, pos):
++                        break
++                else:
++                    raise UnsafeEditor("Character verification failed")
++            print(f"Ultron verified {len(text)} keyboard characters in the editor.", flush=True)
++        except Exception as exc:
++            res.error = str(exc) if isinstance(exc, UnsafeEditor) else "Editor verification unavailable"
++            self.killswitch.trigger(res.error)
+diff --git a/tests/test_ultron_typing.py b/tests/test_ultron_typing.py
+new file mode 100644
+index 0000000..0230fb8
+--- /dev/null
++++ b/tests/test_ultron_typing.py
+@@ -0,0 +1,145 @@
++"""Offline tests exercise the real executor with a fake editor and input sink."""
++import asyncio
++import sys
++from unittest.mock import AsyncMock, Mock
++
++import pytest
++
++if sys.platform != "win32":
++    pytest.skip("Windows editor guard", allow_module_level=True)
++
++from freefall.act import ultron_typing as guard
++from freefall.act.executor import Executor
++from freefall.clock import SessionClock
++from freefall.commands import parse_line
++
++
++@pytest.fixture
++def session(monkeypatch):
++    editor = Mock()
++    editor.focused.return_value = True
++    state = ["", 0]
++    editor.read.side_effect = lambda: tuple(state)
++    monkeypatch.setattr(guard, "target_editor", lambda blank: editor)
++    sink = Mock(max_type_chars=1000)
++
++    def write(event):
++        state[0] += event.text
++        state[1] += len(event.text.encode("utf-16-le")) // 2
++
++    sink.post.side_effect = write
++    executor = guard.VerifiedExecutor(sink, SessionClock(), live=True)
++    prompt = AsyncMock(return_value=True)
++    confirm = executor.wrap_confirmation(prompt)
++    return executor, editor, state, sink, prompt, confirm
++
++
++def test_verified_per_character_and_duplicate(session, monkeypatch):
++    executor, editor, state, sink, prompt, confirm = session
++    sleep = AsyncMock()
++    monkeypatch.setattr(guard.asyncio, "sleep", sleep)
++    cmd = parse_line('type "hello"')
++
++    async def run():
++        assert await confirm(cmd, None)
++        result = await executor.execute(cmd, None)
++        assert result.injected and not result.error
++        assert not await confirm(parse_line(cmd.raw), None)
++        assert (await executor.execute(cmd, None)).error
++
++    asyncio.run(run())
++    assert state == ["hello", 5]
++    assert [c.args[0].text for c in sink.post.call_args_list] == list("hello")
++    assert sum(c.args == (.12,) for c in sleep.await_args_list) == 4
++    prompt.assert_awaited_once()
++    editor.restore.assert_called_once()
++
++
++@pytest.mark.parametrize("reason", ["denied", "focus", "changed", "stop", "nonblank", "unsupported"])
++def test_no_input_without_safe_target_and_approval(session, reason, monkeypatch):
++    executor, editor, state, sink, prompt, confirm = session
++    monkeypatch.setattr(guard.asyncio, "sleep", AsyncMock())
++    cmd = parse_line('type "abc"')
++    if reason == "denied":
++        prompt.return_value = False
++    if reason == "nonblank":
++        state[:] = ["old", 3]
++        executor.blank_notepad = True
++    if reason == "unsupported":
++        editor.read.side_effect = guard.UnsafeEditor()
++
++    async def run():
++        ok = await confirm(cmd, None)
++        assert ok == (reason not in {"denied", "nonblank", "unsupported"})
++        if reason == "focus":
++            editor.focused.return_value = False
++        if reason == "changed":
++            state[:] = ["other", 5]
++        if reason == "stop":
++            executor.killswitch.trigger("test")
++        assert (await executor.execute(cmd, None)).error
++
++    asyncio.run(run())
++    sink.post.assert_not_called()
++
++
++@pytest.mark.parametrize("reason", ["focus", "mismatch", "takeover", "escape", "partial"])
++def test_partial_write_stops_without_replay(session, reason, monkeypatch):
++    executor, editor, state, sink, prompt, confirm = session
++    monkeypatch.setattr(guard.asyncio, "sleep", AsyncMock())
++    executor.user_event_count = lambda: 0
++
++    def first(event):
++        state[:] = [event.text, 1]
++        if reason == "focus":
++            editor.focused.return_value = False
++        if reason == "mismatch":
++            state[0] = "z"
++        if reason == "takeover":
++            executor.user_event_count = lambda: 1
++        if reason == "escape":
++            executor.killswitch.trigger("escape")
++        if reason == "partial":
++            raise OSError("partial send")
++
++    if reason == "takeover":
++        executor.user_event_count = lambda: sink.post.call_count
++    sink.post.side_effect = first
++    cmd = parse_line('type "abc"')
++
++    async def run():
++        assert await confirm(cmd, None)
++        assert (await executor.execute(cmd, None)).error
++        assert not await confirm(cmd, None)
++
++    asyncio.run(run())
++    sink.post.assert_called_once()
++    assert executor.killswitch.stopped
++
++
++def test_standalone_executor_keeps_original_chunking():
++    sink = Mock(max_type_chars=1000)
++    result = asyncio.run(Executor(sink, SessionClock(), live=True).execute(parse_line('type "abc"'), None))
++    assert result.injected
++    sink.post.assert_called_once()
++    assert sink.post.call_args.args[0].text == "abc"
++
++
++@pytest.mark.parametrize("foreground,focus,accepted", [(10, 11, True), (11, 11, True), (10, 12, False), (13, 11, False)])
++def test_focus_requires_same_editor(monkeypatch, foreground, focus, accepted):
++    editor = guard.Editor(10, 11, 100, "Edit")
++    monkeypatch.setattr(guard.Editor, "validate", lambda self: None)
++    monkeypatch.setattr(guard.gui, "GetForegroundWindow", lambda: foreground)
++    monkeypatch.setattr(guard, "focus_handle", lambda: focus)
++    assert editor.focused() is accepted
++
++
++def test_no_guess_between_blank_notepads(monkeypatch):
++    monkeypatch.setattr(guard.gui, "EnumWindows", lambda fn, arg: fn(10, arg))
++    monkeypatch.setattr(guard.gui, "EnumChildWindows", lambda root, fn, arg: [fn(i, arg) for i in (11, 12)])
++    monkeypatch.setattr(guard.gui, "IsWindowVisible", lambda h: True)
++    monkeypatch.setattr(guard.gui, "IsIconic", lambda h: False)
++    monkeypatch.setattr(guard.gui, "GetClassName", lambda h: "Notepad" if h == 10 else "RichEditD2DPT")
++    monkeypatch.setattr(guard.Editor, "capture", lambda h: Mock(read=lambda: ("", 0)))
++    with pytest.raises(guard.UnsafeEditor):
++        guard.target_editor(True)

@@ -1,3 +1,28 @@
+# core (clap automation)
 sounddevice
 numpy
 scipy
+# GUI extras
+Pillow
+requests
+# voice out: neural voice + player, offline fallback
+edge-tts
+pygame
+pyttsx3
+# voice in
+SpeechRecognition
+# hand gestures + air mouse
+opencv-python
+mediapipe
+pyautogui
+
+# ULTRON window
+pywebview
+# Retrieval, recurring schedules, and local speech
+ddgs
+pypdf
+openpyxl
+croniter
+faster-whisper
+av<19
+pywin32; sys_platform == "win32"
