@@ -3,28 +3,215 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import copy
+import datetime
 import socket
+import threading
 import time
 import xml.etree.ElementTree as ET
 import zipfile
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 
 import requests
 
 
-def public_url(url):
+# ── tunables ──────────────────────────────────────────────────────────
+SEARCH_BUDGET_SECONDS = 12.0    # one overall budget per web search, across every provider fallback
+NEWS_BUDGET_SECONDS = 12.0      # same for one news lookup, including its single retry
+PROVIDER_TIMEOUT_SECONDS = 6.0  # most one provider may use; always capped by what is left of the budget
+SEARCH_CACHE_SECONDS = 300.0
+NEWS_CACHE_SECONDS = 120.0
+CACHE_ENTRIES = 64
+MAX_RESULTS = 5
+MAX_NEWS = 8
+ENOUGH_RESULTS = 3              # stop falling back once this many usable results are in hand
+USER_AGENT = "UltronDesktop/1.0"
+# `kind` says what sort of evidence an item is. The news value keeps its older
+# wording, which existing callers match on; `evidence` is the short exact label.
+SNIPPET_KIND, PAGE_KIND = "snippet", "page"
+NEWS_KIND = "headline only; open or search for the original article before detailed analysis"
+TRACKING = {"fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "yclid", "igshid", "mc_cid", "mc_eid",
+            "ref_src", "srsltid", "_ga", "_gl"}
+STOPWORDS = {"the", "a", "an", "of", "in", "on", "for", "to", "and", "or", "is", "are", "was", "what", "who",
+             "when", "how", "with", "by", "at", "from", "about", "me", "my", "please"}
+
+
+def _now():
+    return time.monotonic()
+
+
+def _url_parts(url):
     parts = urlsplit(str(url))
     if parts.scheme not in ("https", "http") or not parts.hostname or parts.username or parts.password:
         raise ValueError("Use a public HTTP(S) URL without credentials.")
     if parts.port not in (None, 80, 443):
         raise ValueError("Only standard web ports are supported.")
+    return parts
+
+
+def public_url(url):
+    parts = _url_parts(url)
     addresses = socket.getaddrinfo(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80))
     if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
         raise ValueError("Private/local network addresses are not web-reading targets.")
     return str(url)
+
+
+def _usable_source(url):
+    """public_url's rules for a search-result link, without a DNS lookup per result.
+
+    Results are only cited, not fetched; read_web still resolves and re-checks a
+    link with public_url before it connects.
+    """
+    try:
+        url = str(url or "").strip()
+        if not url or re.search(r"\s", url):
+            return False
+        host = _url_parts(url).hostname.lower().rstrip(".")
+        try:
+            return ipaddress.ip_address(host).is_global
+        except ValueError:
+            pass
+        return ("." in host and host != "localhost"
+                and not host.endswith((".local", ".localhost", ".internal", ".lan", ".home", ".test", ".invalid")))
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def _url_key(url):
+    """Identity of a link for de-duplication: scheme, www., trailing slash and tracking parameters ignored."""
+    parts = urlsplit(str(url).strip())
+    host = (parts.hostname or "").lower().rstrip(".")
+    host = host[4:] if host.startswith("www.") else host
+    query = sorted((k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+                   if not k.lower().startswith("utm_") and k.lower() not in TRACKING)
+    return host + (parts.path.rstrip("/") or "") + ("?" + urlencode(query) if query else "")
+
+
+def _words(text):
+    return re.findall(r"[^\W_]+", str(text).casefold(), re.UNICODE)
+
+
+def _dedupe(rows):
+    """Drop rows that repeat an earlier link or carry a near-identical title."""
+    kept, links, titles = [], set(), []
+    for row in rows:
+        link, title = _url_key(row["source"]), set(_words(row["title"]))
+        if link in links:
+            continue
+        # Very short titles ("Home", "Python") are too generic to identify a page.
+        title = title if len(title) >= 3 else None
+        if title and any(len(title & seen) / len(title | seen) >= 0.9 for seen in titles):
+            continue
+        links.add(link)
+        if title:
+            titles.append(title)
+        kept.append(row)
+    return kept
+
+
+def _rank(query, rows):
+    """Most query terms in title+snippet first; the sort is stable, so provider order breaks ties."""
+    terms = {w for w in _words(query) if len(w) > 1 and w not in STOPWORDS}
+    if not terms:
+        return list(rows)
+    return sorted(rows, key=lambda r: -len(terms & set(_words(r["title"] + " " + r.get("text", "")))))
+
+
+def _why(error):
+    """A few words on why a provider failed; never a traceback or a long server message."""
+    name = type(error).__name__.lower()
+    if isinstance(error, requests.HTTPError):
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        return f"blocked (HTTP {status})" if status in (401, 403, 429) else f"HTTP {status or 'error'}"
+    if isinstance(error, (requests.Timeout, TimeoutError)) or "timeout" in name:
+        return "timeout"
+    if isinstance(error, requests.ConnectionError):
+        return "connection failed"
+    if "ratelimit" in name:
+        return "blocked (rate-limited)"
+    if isinstance(error, ImportError):
+        return "not installed"
+    if isinstance(error, (ET.ParseError, requests.exceptions.JSONDecodeError)):
+        return "malformed response"
+    message = (str(error).strip().splitlines() or [""])[0]
+    if "no results" in message.lower():
+        return "no results"
+    if re.search(r"rate.?limit|captcha|forbidden|blocked|\b(?:403|429)\b", message, re.I):
+        return "blocked"
+    return (type(error).__name__ + (": " + message[:80] if message else ""))[:110]
+
+
+def _transient(error):
+    if isinstance(error, requests.HTTPError):
+        status = getattr(getattr(error, "response", None), "status_code", 0) or 0
+        return status == 429 or status >= 500
+    return isinstance(error, (requests.Timeout, requests.ConnectionError, TimeoutError))
+
+
+def _bounded(work, seconds):
+    """Run one provider call, giving up after `seconds` even if its library ignores its own timeout."""
+    box = {}
+
+    def run():
+        try:
+            box["value"] = work()
+        except Exception as e:
+            box["error"] = e
+
+    worker = threading.Thread(target=run, daemon=True, name="ultron-search")
+    worker.start()
+    worker.join(max(0.05, seconds))
+    if worker.is_alive():
+        raise TimeoutError("provider exceeded its time budget")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+class _Cache:
+    """Small thread-safe TTL cache. Stores and returns copies; failures are never stored."""
+
+    def __init__(self):
+        self.lock, self.rows = threading.Lock(), {}
+
+    def get(self, key):
+        with self.lock:
+            hit = self.rows.get(key)
+            if hit is None:
+                return None
+            if hit[0] <= _now():
+                del self.rows[key]
+                return None
+            return copy.deepcopy(hit[1])
+
+    def put(self, key, value, seconds):
+        with self.lock:
+            now = _now()
+            self.rows.pop(key, None)
+            for stale in [k for k, v in self.rows.items() if v[0] <= now]:
+                del self.rows[stale]
+            while len(self.rows) >= CACHE_ENTRIES:
+                del self.rows[next(iter(self.rows))]   # oldest insertion
+            self.rows[key] = (now + seconds, copy.deepcopy(value))
+
+    def clear(self):
+        with self.lock:
+            self.rows.clear()
+
+
+_cache = _Cache()
+
+
+def clear_cache():
+    _cache.clear()
+
+
+def _query_key(kind, query):
+    return kind, " ".join(query.casefold().split())
 
 
 class PageText(HTMLParser):
@@ -49,12 +236,14 @@ class PageText(HTMLParser):
 
 
 def read_web(url):
+    import ultron_policy
+    ultron_policy.require_network("web")
     with requests.Session() as session:
         session.trust_env = False
         for _ in range(5):
             url = public_url(url)
             with session.get(url, timeout=(5, 12), allow_redirects=False, stream=True,
-                             headers={"User-Agent": "UltronDesktop/1.0"}) as response:
+                             headers={"User-Agent": USER_AGENT}) as response:
                 if response.status_code in (301, 302, 303, 307, 308):
                     url = urljoin(url, response.headers.get("Location", ""))
                     continue
@@ -76,73 +265,180 @@ def read_web(url):
                 text = re.sub(r"\n\s*\n+", "\n", text).strip()
                 if not text:
                     raise ValueError("No readable text found. The page may require JavaScript or login.")
-                return {"source": url, "text": text[:12000], "truncated": len(text) > 12000}
+                return {"source": url, "text": text[:12000], "truncated": len(text) > 12000,
+                        "kind": PAGE_KIND, "evidence": PAGE_KIND}
         raise ValueError("Too many redirects.")
 
 
+def _you(query, timeout):
+    response = requests.get("https://api.you.com/v1/agents/search", params={"query": query, "count": MAX_RESULTS},
+                            timeout=(min(4.0, timeout), timeout),
+                            headers={"Accept": "application/json", "User-Agent": USER_AGENT})
+    response.raise_for_status()
+    web = response.json().get("results", {}).get("web", [])
+    return [{"title": r.get("title", ""), "source": r.get("url", ""),
+             "text": " ".join(r.get("snippets") or [r.get("description") or ""])} for r in web[:MAX_RESULTS]]
+
+
+def _ddgs(backend):
+    def search(query, timeout):
+        from ddgs import DDGS
+        found = DDGS(timeout=max(1, int(timeout))).text(query, max_results=MAX_RESULTS, backend=backend)
+        return [{"title": r.get("title", ""), "source": r.get("href", ""), "text": r.get("body", "")} for r in found or []]
+    return search
+
+
+# Tried in this order, each at most once per search. Free engines block or rate-limit at times.
+WEB_PROVIDERS = [("you.com", _you), ("duckduckgo", _ddgs("duckduckgo")), ("brave", _ddgs("brave")), ("yahoo", _ddgs("yahoo"))]
+
+
+def _clean(rows, provider):
+    """Keep only rows with a title and a public http(s) link; shape them for callers."""
+    out = []
+    for r in rows if isinstance(rows, (list, tuple)) else []:
+        if not isinstance(r, dict):
+            continue
+        title = " ".join(str(r.get("title") or "").split())
+        source = str(r.get("source") or "").strip()
+        if title and _usable_source(source):
+            out.append({"title": title[:250], "source": source, "text": " ".join(str(r.get("text") or "").split())[:1200],
+                        "kind": SNIPPET_KIND, "evidence": SNIPPET_KIND, "provider": provider})
+    return out
+
+
 def search_web(query):
+    import ultron_policy
+    ultron_policy.require_network("web")
     query = str(query).strip()
     if not 1 <= len(query) <= 500:
         raise ValueError("Search queries need 1–500 characters.")
-    try:
-        response = requests.get("https://api.you.com/v1/agents/search",
-                                params={"query": query, "count": 5}, timeout=(5, 15),
-                                headers={"Accept": "application/json", "User-Agent": "UltronDesktop/1.0"})
-        response.raise_for_status()
-        web = response.json().get("results", {}).get("web", [])
-        if web:
-            return [{"title": str(r.get("title", ""))[:250], "source": r.get("url", ""),
-                     "text": " ".join(r.get("snippets") or [r.get("description", "")])[:1200],
-                     "kind": "search snippet"} for r in web[:5]]
-    except (requests.RequestException, ValueError, TypeError, AttributeError):
-        pass
-    from ddgs import DDGS
-    rows, failure = None, None
-    for backend in ("duckduckgo,brave", "google", "auto"):   # free providers block or rate-limit at times
+    key = _query_key("web", query)
+    cached = _cache.get(key)
+    if cached is not None:
+        return cached
+    deadline = _now() + SEARCH_BUDGET_SECONDS
+    rows, tried, broken = [], [], False
+    for name, provider in WEB_PROVIDERS:
+        remaining = deadline - _now()
+        if remaining < 1:
+            tried.append(f"{name}: skipped, time budget used")
+            continue
+        allowed = min(PROVIDER_TIMEOUT_SECONDS, remaining)
         try:
-            found = DDGS(timeout=10).text(query, max_results=5, backend=backend)
-            # Some engines return relative redirect links, which are useless as sources.
-            rows = [r for r in found if str(r.get("href", "")).lower().startswith(("http://", "https://"))]
-            if rows:
-                break
+            found = _clean(_bounded(lambda: provider(query, allowed), allowed), name)
         except Exception as e:
-            failure = e
-            time.sleep(0.5)
+            why = _why(e)
+            broken = broken or why != "no results"
+            tried.append(f"{name}: {why}")
+            continue
+        if not found:
+            tried.append(f"{name}: no results")
+            continue
+        rows = _dedupe(rows + found)
+        if len(rows) >= ENOUGH_RESULTS:
+            break
     if not rows:
-        e = failure
-        raise RuntimeError("Web search is unavailable or rate-limited. Try later, or give a public page URL to read directly.") from e
-    return [{"title": str(r.get("title", ""))[:250], "source": r.get("href", ""),
-             "text": str(r.get("body", ""))[:1200], "kind": "search snippet"} for r in rows]
+        lead = "Web search failed" if broken else "Web search returned nothing"
+        raise ValueError(f"{lead} for {query[:80]!r} within {SEARCH_BUDGET_SECONDS:g} s. Providers tried: "
+                         + "; ".join(tried) + ". Nothing was verified; try again later or give a public page URL to read.")
+    rows = _rank(query, rows)[:MAX_RESULTS]
+    _cache.put(key, rows, SEARCH_CACHE_SECONDS)
+    return rows
 
 
-def search_news(query):
-    """Dated news discovery; headlines are not evidence of a full article's contents."""
-    query = str(query).strip()
-    if not 1 <= len(query) <= 500:
-        raise ValueError("News queries need 1–500 characters.")
-    # Default to the last day; an explicit feed time filter can request a wider period.
-    feed_query = query if re.search(r"\b(?:when|after|before):", query, re.I) else query + " when:1d"
+def _news_feed(feed_query, deadline):
+    remaining = deadline - _now()
+    if remaining < 1:
+        raise TimeoutError("time budget used")
     with requests.get("https://news.google.com/rss/search", params={"q": feed_query, "hl": "en-IN", "gl": "IN", "ceid": "IN:en"},
-                      timeout=(5, 15), stream=True) as response:
+                      timeout=(min(5.0, remaining), min(8.0, remaining)), stream=True,
+                      headers={"User-Agent": USER_AGENT}) as response:
         response.raise_for_status()
         content = bytearray()
         for chunk in response.iter_content(16384):
             content.extend(chunk)
             if len(content) > 500_000:
                 raise ValueError("News feed exceeds the reading limit.")
-    rows = []
-    for item in ET.fromstring(content).findall("./channel/item")[:8]:
-        date = item.findtext("pubDate", "")
+            if _now() > deadline:
+                raise TimeoutError("time budget used")
+    if re.search(rb"<!(?:DOCTYPE|ENTITY)", content, re.I):   # a feed has no business declaring entities
+        raise ET.ParseError("unexpected document type")
+    return ET.fromstring(bytes(content))
+
+
+def _news_date(value):
+    """(ISO date, age in whole days) for an RSS date, or ("", None) when it cannot be read."""
+    value = str(value or "").strip()
+    if not value:
+        return "", None
+    try:
+        when = parsedate_to_datetime(value)
+    except (ValueError, TypeError, IndexError):
         try:
-            date = parsedate_to_datetime(date).isoformat()
-        except (ValueError, TypeError):
-            pass
+            when = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return "", None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=datetime.timezone.utc)
+    age = datetime.datetime.now(datetime.timezone.utc) - when
+    return when.isoformat(), max(0, age.days)
+
+
+def _news_rows(feed):
+    rows = []
+    for item in feed.findall("./channel/item"):
+        title = " ".join((item.findtext("title") or "").split())
+        link = (item.findtext("link") or "").strip()
+        if not title or not _usable_source(link):
+            continue
+        published, age = _news_date(item.findtext("pubDate"))
         source = item.find("source")
-        rows.append({"title": item.findtext("title", "")[:400], "source": item.findtext("link", ""),
-                     "published": date, "publisher": source.text if source is not None else "",
-                     "kind": "news headline only; open or search for the original article before detailed analysis"})
+        row = {"title": title[:400], "source": link, "published": published,
+               "publisher": " ".join((source.text or "").split())[:120] if source is not None else "",
+               "kind": NEWS_KIND, "evidence": "headline", "provider": "google-news"}
+        if age is not None:
+            row["age_days"] = age
+        rows.append(row)
+    return _dedupe(rows)[:MAX_NEWS]
+
+
+def search_news(query):
+    """Dated news discovery; headlines are not evidence of a full article's contents."""
+    import ultron_policy
+    ultron_policy.require_network("web")
+    query = str(query).strip()
+    if not 1 <= len(query) <= 500:
+        raise ValueError("News queries need 1–500 characters.")
+    key = _query_key("news", query)
+    cached = _cache.get(key)
+    if cached is not None:
+        return cached
+    # Default to the last day; an explicit feed time filter can request a wider period.
+    explicit = re.search(r"\b(?:when|after|before):", query, re.I)
+    feed_query = query if explicit else query + " when:1d"
+    deadline = _now() + NEWS_BUDGET_SECONDS
+    rows, tried, broken = [], [], False
+    for attempt in range(2):   # one request, plus at most one retry
+        label = "google-news" + (" (retry)" if attempt else "")
+        try:
+            rows = _news_rows(_news_feed(feed_query, deadline))
+        except Exception as e:
+            broken = True
+            tried.append(f"{label}: {_why(e)}")
+            if _transient(e) and deadline - _now() >= 1:
+                continue
+            break
+        if rows:
+            break
+        tried.append(f"{label}: no results" + ("" if explicit else f" for {feed_query.rsplit(' ', 1)[-1]}"))
+        if explicit:
+            break
+        feed_query = query + " when:7d"   # nothing in the last day: look once at the last week
     if not rows:
-        raise ValueError("No recent news matched. Try a topic or place name.")
+        lead = "News search failed" if broken else "News search returned nothing"
+        raise ValueError(f"{lead} for {query[:80]!r}. Providers tried: " + "; ".join(tried)
+                         + ". No recent news matched or could be verified; try a topic or place name, or try again later.")
+    _cache.put(key, rows, NEWS_CACHE_SECONDS)
     return rows
 
 

@@ -29,6 +29,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import deque
 from typing import Callable, Optional
 
 import numpy as np
@@ -82,6 +83,9 @@ class Speaker:
         self.speaking = threading.Event()
         self._pending = 0
         self._pending_lock = threading.Lock()
+        self._spoken: deque = deque(maxlen=16)   # (when, sentence) recently sent to the voice
+        self._last_active = 0.0                  # monotonic time speech last started or ended
+        self.on_audio: Optional[Callable[[], None]] = None   # one-shot: next sentence starts playing
         self._tmpdir = os.path.join(tempfile.gettempdir(), "jarvis_tts")
         os.makedirs(self._tmpdir, exist_ok=True)
 
@@ -125,6 +129,7 @@ class Speaker:
             return
         with self._pending_lock:
             self._pending += 1
+        self._spoken.append((time.monotonic(), text))
         self._set_speaking(True)
         self._text_q.put((self._gen, text))
 
@@ -156,12 +161,34 @@ class Speaker:
     def is_busy(self) -> bool:
         return self.speaking.is_set()
 
+    # ── what the microphone needs to know to ignore Ultron's own voice ──
+    def spoke_since(self, moment: float) -> bool:
+        """True if any speech was playing at or after `moment` (time.monotonic())."""
+        return self.speaking.is_set() or self._last_active >= moment
+
+    def quiet_for(self) -> float:
+        """Seconds since the voice last stopped; 0 while speaking."""
+        if self.speaking.is_set():
+            return 0.0
+        return float("inf") if not self._last_active else time.monotonic() - self._last_active
+
+    def recent_speech(self, window: float = 20.0) -> list:
+        cutoff = time.monotonic() - window
+        return [text for when, text in list(self._spoken) if when >= cutoff]
+
+    def heard_self(self, text: str, window: float = 20.0) -> bool:
+        """True when recognised speech is just Ultron's own recent words coming back in."""
+        from ultron_wake import is_echo
+        return is_echo(text, self.recent_speech(window))
+
     # ── internals ────────────────────────────────────────────────
     def _set_speaking(self, on: bool) -> None:
         if on and not self.speaking.is_set():
+            self._last_active = time.monotonic()
             self.speaking.set()
             self.on_state(True)
         elif not on and self.speaking.is_set():
+            self._last_active = time.monotonic()
             self.speaking.clear()
             self.on_state(False)
 
@@ -173,6 +200,9 @@ class Speaker:
             self._set_speaking(False)
 
     def _use_edge(self) -> bool:
+        import ultron_policy
+        if not ultron_policy.network("tts"):
+            return False   # offline or privacy mode: the Windows voice speaks instead
         return (self.cfg.get("voice", "engine") == "edge"
                 and self._edge_ok and self._pygame_ok
                 and time.time() >= self._edge_down_until)
@@ -224,6 +254,12 @@ class Speaker:
                     self._safe_remove(payload)
                 continue
             self._interrupt.clear()
+            hook, self.on_audio = self.on_audio, None
+            if hook is not None:
+                try:
+                    hook()           # first sound of a reply: used to time voice latency
+                except Exception:
+                    pass
             try:
                 if kind == "file":
                     self._play_file(payload)
@@ -352,17 +388,56 @@ _whisper_model = None
 _whisper_key = None
 
 
+_gpu_unusable = False      # set once the GPU libraries turn out to be missing; CPU from then on
+
+
+def whisper_device(options=None) -> str:
+    """The device recognition will really run on ("cpu" or "cuda")."""
+    wanted = str((options or {}).get("whisper_device", "cpu") or "cpu").lower()
+    return "cpu" if _gpu_unusable or wanted not in ("cuda", "gpu") else "cuda"
+
+
+_gpu_paths_added = False
+
+
+def _add_gpu_libraries() -> None:
+    """NVIDIA's pip packages (nvidia-cublas-cu12, nvidia-cudnn-cu12) put their DLLs in
+    site-packages\\nvidia\\*\\bin, where Windows does not look. Make them findable, once."""
+    global _gpu_paths_added
+    if _gpu_paths_added or os.name != "nt":
+        return
+    _gpu_paths_added = True
+    import glob
+    import site
+    roots = list(site.getsitepackages()) + [site.getusersitepackages()]
+    for folder in sorted({d for root in roots for d in glob.glob(os.path.join(root, "nvidia", "*", "bin"))}):
+        try:
+            os.add_dll_directory(folder)
+        except OSError:
+            continue
+        os.environ["PATH"] = folder + os.pathsep + os.environ.get("PATH", "")
+
+
 def load_whisper(options=None, local_only=True):
-    """Use CPU int8 by default, sharing one model between wake and voice capture."""
+    """Use CPU int8 by default, sharing one model between wake and voice capture.
+    speech.whisper_device "cuda" runs on the NVIDIA GPU when its CUDA libraries are installed."""
     global _whisper_model, _whisper_key
     from faster_whisper import WhisperModel
     options = options or {}
-    key = (options.get("whisper_model", "base"), options.get("whisper_device", "cpu"))
+    device = whisper_device(options)
+    key = (options.get("whisper_model", "base"), device)
     if _whisper_model is None or _whisper_key != key:
-        _whisper_model = WhisperModel(key[0], device=key[1], compute_type="int8", cpu_threads=4,
-                                      local_files_only=local_only)
+        if device == "cuda":
+            _add_gpu_libraries()
+        _whisper_model = WhisperModel(key[0], device=device, compute_type="int8" if device == "cpu" else "int8_float16",
+                                      cpu_threads=4, local_files_only=local_only)
         _whisper_key = key
     return _whisper_model
+
+
+def _gpu_problem(error: Exception) -> bool:
+    text = str(error).lower()
+    return any(k in text for k in ("cublas", "cudnn", "cuda", "cudart", "gpu", "out of memory"))
 
 
 def transcribe(audio: np.ndarray, sample_rate: int, language: str = "en-IN", options=None) -> Optional[str]:
@@ -378,34 +453,22 @@ def transcribe(audio: np.ndarray, sample_rate: int, language: str = "en-IN", opt
         except Exception:
             if (options or {}).get("engine") == "whisper":
                 raise RuntimeError("Could not resample audio for offline recognition.")
+    import ultron_policy
+    if (options or {}).get("engine") != "whisper":
+        ultron_policy.require_network("stt")   # Google recognition is an online service
     if (options or {}).get("engine") == "whisper":
+        global _gpu_unusable
         try:
-            with _whisper_lock:
-                model = load_whisper(options)
-                # Indian English speakers also dictate Hindi and mixed commands.
-                # Leave persisted settings and English-only models unchanged.
-                bilingual = (language.lower() == "en-in" and
-                             getattr(getattr(model, "model", None), "is_multilingual", False) is True)
-                samples = np.asarray(audio, dtype=np.float32).ravel()
-                decode = dict(
-                    beam_size=5,
-                    hotwords=", ".join(filter(None, [str(options.get("wake_word") or "ultron"),
-                                                    str(options.get("hotwords", ""))])),
-                    condition_on_previous_text=False, vad_filter=True,
-                    vad_parameters={"min_speech_duration_ms": 100, "speech_pad_ms": 300},
-                )
-                segments, info = model.transcribe(samples, language=None if bilingual else language.split("-")[0], **decode)
-                if bilingual and info.language not in ("en", "hi"):
-                    segments, _ = model.transcribe(samples, language="en", **decode)
-                # Drop segments Whisper itself rates as non-speech or low-confidence;
-                # on background noise it otherwise invents words (often the hotwords).
-                def confident(seg):
-                    scores = [getattr(seg, k, None) for k in ("no_speech_prob", "avg_logprob", "compression_ratio")]
-                    if not all(isinstance(v, (int, float)) for v in scores):
-                        return True
-                    return scores[0] < 0.6 and scores[1] > -1.0 and scores[2] < 2.4
-                kept = [s.text.strip() for s in segments if confident(s)]
-                return " ".join(kept).strip() or None
+            return _whisper_transcribe(audio, language, options)
+        except Exception as e:
+            if whisper_device(options) == "cpu" or not _gpu_problem(e):
+                raise RuntimeError(f"Offline recognition failed: {e}. Download the Whisper model first or select Google in Systems.") from e
+            # The GPU path needs NVIDIA's cuBLAS and cuDNN libraries. Without them, say so once
+            # and recognise on the CPU for the rest of this session instead of failing every time.
+            _gpu_unusable = True
+            print(f"Speech recognition on the GPU is unavailable ({str(e)[:120]}). Using the CPU.")
+        try:
+            return _whisper_transcribe(audio, language, options)
         except Exception as e:
             raise RuntimeError(f"Offline recognition failed: {e}. Download the Whisper model first or select Google in Systems.") from e
     import speech_recognition as sr
@@ -419,3 +482,35 @@ def transcribe(audio: np.ndarray, sample_rate: int, language: str = "en-IN", opt
         return None
     except sr.RequestError as e:
         raise RuntimeError(f"Speech service unreachable: {e}") from e
+
+
+def _whisper_transcribe(audio, language, options) -> Optional[str]:
+    """One offline recognition pass on the selected device. Raises on failure."""
+    with _whisper_lock:
+        model = load_whisper(options)
+        # Indian English speakers also dictate Hindi and mixed commands.
+        # Leave persisted settings and English-only models unchanged.
+        bilingual = (language.lower() == "en-in" and
+                     getattr(getattr(model, "model", None), "is_multilingual", False) is True)
+        samples = np.asarray(audio, dtype=np.float32).ravel()
+        decode = dict(
+            # speech.beam_size: measured on this PC, 5 and 1 take the same time (the fixed cost is
+        # Whisper's 30-second encoder pass), so the more accurate 5 stays the default.
+            beam_size=max(1, min(10, int(options.get("beam_size", 5) or 5))),
+            hotwords=", ".join(filter(None, [str(options.get("wake_word") or "ultron"),
+                                            str(options.get("hotwords", ""))])),
+            condition_on_previous_text=False, vad_filter=True,
+            vad_parameters={"min_speech_duration_ms": 100, "speech_pad_ms": 300},
+        )
+        segments, info = model.transcribe(samples, language=None if bilingual else language.split("-")[0], **decode)
+        if bilingual and info.language not in ("en", "hi"):
+            segments, _ = model.transcribe(samples, language="en", **decode)
+        # Drop segments Whisper itself rates as non-speech or low-confidence;
+        # on background noise it otherwise invents words (often the hotwords).
+        def confident(seg):
+            scores = [getattr(seg, k, None) for k in ("no_speech_prob", "avg_logprob", "compression_ratio")]
+            if not all(isinstance(v, (int, float)) for v in scores):
+                return True
+            return scores[0] < 0.6 and scores[1] > -1.0 and scores[2] < 2.4
+        kept = [s.text.strip() for s in segments if confident(s)]
+        return " ".join(kept).strip() or None

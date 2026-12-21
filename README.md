@@ -190,6 +190,12 @@ Created on first run. Most of it is also editable from the GUI.
 - `voice.engine` — `"edge"` (neural, needs internet) or `"sapi"` (offline). Install the **English (UK)** speech pack
   in Windows Settings → Time & language → Speech to get the offline British voice “George”.
 - `speech.language` — recogniser language, default `en-IN`.
+- `speech.wake_variants` — accept near-misses of the wake name such as "Altron" (default `true`).
+- `speech.echo_guard_seconds` — how long after Ultron stops speaking the wake listener ignores what it hears (default `0.4`).
+- `speech.reconnect` — reopen the microphone by itself after it drops (default `true`).
+- `speech.beam_size` — Whisper beam size, 1 to 10 (default `5`).
+- `speech.whisper_device` — `"cpu"` by default. `"cuda"` runs Whisper on an NVIDIA GPU, about ten times faster here, and needs `pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12>=9,<10"`. If the libraries cannot be loaded Ultron says so once and uses the CPU.
+- `brain.recall_archive` — let the local model see matching turns from older conversations (default `true`).
 - `user_title` — what Jarvis calls you (default `sir`).
 
 ## Files
@@ -199,7 +205,9 @@ Created on first run. Most of it is also editable from the GUI.
 | `ultron.py` | **Ultron app (start here)** — native window + bridge to the orb UI |
 | `ultron_ui/` | Built orb interface (static files, no Node.js needed) |
 | `ultron_ui_src/` | Source of the interface (Next.js + Three.js) |
-| `jarvis_brain.py` | Ollama client, built-in commands, PC actions |
+| `jarvis_brain.py` | Routing, built-in commands, PC actions, history |
+| `ultron_ollama.py` | Ollama client |
+| `ultron_wake.py` | Wake-name matching and the self-trigger guard |
 | `jarvis_voice.py` | Neural / offline voice, speech-to-text |
 | `jarvis_gestures.py` | MediaPipe hand tracking, gestures, air mouse |
 | `jarvis_mic.py` | One shared microphone stream for voice and wake word |
@@ -388,3 +396,19 @@ request; it does not prove an app finished loading or passed its sign-in screen.
 
 Launcher regression checks:
 `C:\Python313\python.exe -m unittest -v test_ultron_apps`.
+
+## Task engine, access levels and document writing
+
+Every request runs as a task with named steps. A step is marked *attempted* when the action was sent, *done* when it finished and *verified* only when Ultron read the result back; replies use the same words. The current task and a **STOP TASK** button appear in the conversation panel.
+
+- **Computer access** has four levels: Chat only, Read only, Computer control and Advanced automation. Permission is checked immediately before each action, so lowering the level stops a running task at its next step.
+- **Offline / Auto / Online** in the top bar decides where thinking happens. Auto stays on the local model unless *allow cloud in Auto* is ticked in Setup. Offline and **Privacy mode** block cloud models, web lookups, online speech recognition and online voices; Privacy mode also turns off the camera and wake word.
+- **Documents:** "open Notepad and write a paragraph about …", "create an Excel sheet with …", "create a 3-slide presentation about …", then "make it shorter", "translate it to Hindi", "save it as notes". Sheets and presentations can be edited afterwards too: "add a row for internet with 500", "add another slide about storage batteries", "delete the second slide". Hinglish requests work ("isko thoda short kar do"). Ultron only writes into documents it created, refuses to overwrite one you changed in the meantime, and saving never replaces a file without asking.
+- **Email:** "send an email to rahul dot sharma at gmail dot com saying I will be late tomorrow" opens a filled-in draft in Gmail in your browser, using the account you are already signed in to. Ultron reads back the address, subject and message and sends only after you say "send it". No password or mail API is involved.
+- **Voice:** near-misses of the wake name are accepted, Ultron does not wake on its own voice, and the microphone reconnects after a dropout. **Setup → Show performance** shows how long the last spoken request took.
+- **Memory:** besides saved facts, the local model is given matching turns from older conversations and a digest of the earlier part of a long one.
+- **History tab:** past conversations can be searched, reopened, renamed and deleted. A temporary conversation is not written to disk.
+- **System commands:** media keys, volume, window switching, known folders, file search and system status.
+- **Benchmarks:** `python ultron_bench.py` measures model load time, time to first token and speed. `python ultron_voice_bench.py` measures speech recognition on synthetic speech, with no microphone and no sound (`--device cuda` for the GPU).
+
+The full command list is in `commands.txt`. Development status is in `PROGRESS.md`, `IMPLEMENTATION_PLAN.md` and `TEST_REPORT.md`; `context.md` is the short orientation for a new session.

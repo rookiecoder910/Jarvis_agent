@@ -18,6 +18,11 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(APP_DIR, "jarvis_config.json")
 
 DEFAULTS: dict = {
+    # "mode" (offline | auto | online) and brain.access_level (chat | read | control | advanced)
+    # are deliberately not defaulted here: ultron_policy derives them from older settings.
+    "privacy": {"enabled": False},
+    "routing": {"auto_cloud": False},       # Auto mode may use the cloud brain for hard requests
+    "automation": {"style": "direct"},      # direct | visible (word-by-word typing with a pointer halo)
     "assistant_name": "Ultron",
     "user_title": "sir",
 
@@ -42,7 +47,8 @@ DEFAULTS: dict = {
     "speech": {
         "engine": "google",           # whisper = offline, with a downloaded local model
         "whisper_model": "small",
-        "whisper_device": "cpu",      # leave GPU memory available for Ollama
+        "whisper_device": "cpu",      # "cuda" = NVIDIA GPU (needs cuBLAS + cuDNN; falls back to cpu without them)
+        "beam_size": 5,               # 1-10; measured: no speed gain from lowering it
         "hotwords": "Brave, Google Chrome, Camera, Codex, Claude, Visual Studio Code, Calculator, Notepad",
         "device": None,
         "min_rms": 0.0015,
@@ -51,6 +57,11 @@ DEFAULTS: dict = {
         "language": "en-IN",
         "wake_word": "ultron",
         "wake_enabled": False,
+        # True: a mis-heard name ("Altron", "Ultran", "Jarvis") wakes Ultron when it is the first
+        # word. False: only the exact wake word, as in earlier versions.
+        "wake_variants": True,
+        "echo_guard_seconds": 0.4,    # wait this long after Ultron stops speaking before listening
+        "reconnect": True,            # reopen the microphone by itself after a dropout
         "silence_seconds": 0.9,
         "max_seconds": 12,
     },
@@ -71,7 +82,14 @@ DEFAULTS: dict = {
         "model": "",
         "temperature": 0.6,
         "num_ctx": 0,                  # 0 = let Ollama size the context for your GPU
+        # How long Ollama keeps the model in memory after a request: "30m", "2h",
+        # 0 = unload straight away, -1 = keep until Ollama stops. This is the idle unload.
         "keep_alive": "30m",
+        # On exit, unload the models Ultron itself loaded (frees the GPU memory).
+        "unload_on_exit": True,
+        # On exit, also stop the Ollama server, but only one Ultron started itself.
+        "stop_ollama_on_exit": False,
+        "recall_archive": True,       # bring matching exchanges from older conversations (local model only)
         "history_turns": 10,
         "allow_actions": True,
         "think": False,

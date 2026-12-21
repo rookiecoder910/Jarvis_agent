@@ -11,6 +11,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import HistoryPanel from "./HistoryPanel";
 import { createOrbScene, type OrbSceneApi } from "@/lib/orbScene";
 import PersonalPanel, { type Personal } from "./PersonalPanel";
 import SpeechSettings from "./SpeechSettings";
@@ -38,7 +39,14 @@ interface Settings {
   speech: { device: number | null; min_rms: number; language: string; engine?: string };
   inputDevices: { id: number; name: string }[];
   visionModel: string;
+  automationStyle?: string;
+  policy?: { access: string; mode: string; privacy: boolean; privateChat: boolean; autoCloud: boolean; accessHelp: Record<string, string> };
 }
+interface TaskStep { title: string; status: string; detail: string }
+interface TaskView { id: string; request: string; intent: string; status: string; steps: TaskStep[] }
+interface Latency { voice?: boolean; recognition?: number; text?: number; sound?: number; done?: number }
+interface Stats { latency?: Latency; cpu: number | null; ram_used_gb: number | null; ram_total_gb: number | null; gpu: number | null;
+  vram_used_mb: number | null; vram_total_mb: number | null; battery: number | null; plugged: boolean | null }
 type UltronEvent = { t: string; [k: string]: any };
 
 declare global {
@@ -70,8 +78,21 @@ const TOGGLES: [string, string, string][] = [
 ];
 
 const TABS: [string, string][] = [
-  ["apps", "Apps"], ["personal", "Personal"], ["harness", "Harness"], ["activity", "Activity"], ["setup", "Setup"],
+  ["apps", "Apps"], ["personal", "Personal"], ["history", "History"], ["harness", "Harness"], ["activity", "Log"], ["setup", "Setup"],
 ];
+
+const ACCESS: [string, string][] = [["chat", "Chat"], ["read", "Read"], ["control", "Control"], ["advanced", "Advanced"]];
+const MODES: [string, string, string][] = [
+  ["offline", "Offline", "Local model, local speech and the Windows voice only. Nothing leaves this PC."],
+  ["auto", "Auto", "Built-in commands and the local model first. Web lookups allowed."],
+  ["online", "Online", "Your selected cloud brain answers, with the local model as fallback."],
+];
+const STEP_MARK: Record<string, string> = {
+  pending: "○", running: "●", attempted: "◐", done: "✓", verified: "✓", failed: "✕", cancelled: "■", skipped: "–",
+};
+const STEP_NOTE: Record<string, string> = {
+  attempted: "requested, not confirmed", verified: "verified", failed: "failed", cancelled: "stopped", skipped: "skipped",
+};
 
 const GESTURES: [string, string][] = [
   ["One, two or three fingers", "ChatGPT, YouTube, browser home"],
@@ -122,6 +143,10 @@ export default function UltronApp() {
   const [captureUntil, setCaptureUntil] = useState(0);
   const [visionStatus, setVisionStatus] = useState("");
   const [toolStatus, setToolStatus] = useState<{ name: string; status: string; text: string } | null>(null);
+  const [task, setTask] = useState<TaskView | null>(null);
+  const [taskOpen, setTaskOpen] = useState(true);
+  const [stats, setStats] = useState<Stats | null>(null);
+  const [setupStatus, setSetupStatus] = useState("");
 
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -204,6 +229,9 @@ export default function UltronApp() {
         case "tool":
           setToolStatus({ name: e.name, status: e.status, text: e.text });
           break;
+        case "task":
+          setTask(e.task);
+          break;
         case "mic_level":
           setMicLevel({ value: e.value, rms: e.rms, floor: e.floor });
           break;
@@ -265,21 +293,34 @@ export default function UltronApp() {
     void api("set_toggle", name, v);
   };
 
-  const toggleAccess = async () => {
-    if (!settings || !bridge || accessBusy) return;
+  const setAccess = async (level: string) => {
+    if (!settings?.policy || !bridge || accessBusy || settings.policy.access === level) return;
     setAccessBusy(true);
     setAccessError("");
     try {
-      const result = await api("set_computer_access", !settings.toggles.computer);
+      const result = await api("set_access", level);
       if (!result?.ok) throw new Error();
-      setSettings(prev => prev && ({ ...prev, toggles: {
-        ...prev.toggles, computer: result.enabled, mouse: result.enabled && prev.toggles.mouse,
-      }}));
     } catch {
-      setAccessError("Couldn’t update computer access. Check the core connection.");
+      setAccessError("Couldn’t change computer access. Check the core connection.");
     } finally {
       setAccessBusy(false);
     }
+  };
+
+  const setOption = async (method: string, ...args: any[]) => {
+    setSetupStatus("");
+    try {
+      const result = await api(method, ...args);
+      if (!result?.ok) throw new Error(result?.error || "");
+    } catch (e) {
+      setSetupStatus((e instanceof Error && e.message) || "Couldn’t save that. Check the core connection.");
+    }
+  };
+
+  const loadStats = async () => {
+    const result = await api("system_stats");
+    setStats(result?.ok ? result.stats : null);
+    if (!result?.ok) setSetupStatus("Performance figures are unavailable.");
   };
 
   // ——— keyboard ———
@@ -305,6 +346,11 @@ export default function UltronApp() {
   const cloud = !!settings?.provider && settings.provider !== "ollama";
   const stateLabel = STATE_LABEL[state] || state.toUpperCase();
   const listening = state === "listening";
+  const policy = settings?.policy;
+  const taskRunning = task?.status === "running";
+  const currentStep = task?.steps.find(s => s.status === "running") || (taskRunning ? task?.steps.find(s => s.status === "pending") : undefined);
+  const working = taskRunning || state === "thinking" || state === "speaking";
+  const accessName = ACCESS.find(([id]) => id === policy?.access)?.[1] || "—";
 
   return (
     <div className="app">
@@ -316,8 +362,17 @@ export default function UltronApp() {
         <p className={`link${bridge ? "" : " down"}`} role="status">
           {bridge ? "CORE LINKED" : "CORE LINK OFFLINE · start with ultron.py"}
         </p>
+        <div className="mode-switch" role="radiogroup" aria-label="Operating mode">
+          {MODES.map(([id, label, help]) => (
+            <button key={id} role="radio" aria-checked={policy?.mode === id} title={help}
+              disabled={!bridge || !policy} onClick={() => void setOption("set_mode", id)}>{label}</button>
+          ))}
+        </div>
+        {policy?.privacy && <p className="privacy-flag" role="status">PRIVACY MODE</p>}
         <p className="top-brain">
-          <span>BRAIN</span> {settings?.provider === "openai" ? "OpenAI cloud" : settings?.provider === "gemini" ? "Gemini cloud" : "Local Ollama"}
+          <span>BRAIN</span> {policy?.mode === "offline" || policy?.privacy || !cloud ? "Local Ollama"
+            : settings?.provider === "openai" ? "OpenAI cloud" : "Gemini cloud"}
+          {policy?.mode === "auto" && cloud && !policy.privacy ? (policy.autoCloud ? " · cloud for hard requests" : " · local in Auto") : ""}
         </p>
         <p className="clock"><span>{today}</span><b>{clock}</b></p>
       </header>
@@ -333,6 +388,9 @@ export default function UltronApp() {
           : leftTab === "apps" ? <AppsPanel data={personal.apps} connected={bridge} call={(operation, payload) => api("personal_action", operation, payload)} />
           : leftTab === "personal" ? <PersonalPanel data={personal} connected={bridge} now={now}
               call={(operation, payload) => api("personal_action", operation, payload)} send={text => void api("send_chat", text)} />
+          : leftTab === "history" ? <HistoryPanel connected={bridge} busy={working} privateChat={!!policy?.privateChat}
+              call={(operation, payload) => api("conversation_action", operation, payload)}
+              setPrivate={on => void setOption("set_private_chat", on)} />
           : leftTab === "activity" ? (
             <div className="log-body">
               {!logs.length && <p className="panel-empty">Nothing logged yet.</p>}
@@ -389,6 +447,38 @@ export default function UltronApp() {
                   <button className="small-action" disabled={!bridge || state === "thinking"} onClick={() => void api("send_chat", "analyze screen")}>Explain my screen</button>
                   <p className="form-status" role="status">{visionStatus}</p>
                 </details>
+                <details className="speech-settings"><summary>Privacy and automation</summary>
+                  <button className="small-action wide" role="switch" aria-checked={!!policy?.privacy} disabled={!bridge}
+                    onClick={() => void setOption("set_privacy", !policy?.privacy)}>
+                    Privacy mode: {policy?.privacy ? "ON" : "OFF"}
+                  </button>
+                  <p className="panel-help">Switches off microphone listening, the wake word, the camera, air mouse, cloud AI, the online voice and web lookups. Typed chat with the local model keeps working.</p>
+                  <label className="field">How Ultron writes in documents
+                    <select value={settings.automationStyle || "direct"} onChange={e => void setOption("set_option", "automation_style", e.target.value)}>
+                      <option value="direct">Direct: instant, no cursor movement</option>
+                      <option value="visible">Visible: typed word by word with a pointer halo</option>
+                    </select>
+                  </label>
+                  <button className="small-action" disabled={!bridge} onClick={() => void setOption("pointer_preview")}
+                    title="Shows the halo only. Your cursor is not moved or clicked.">Preview pointer halo</button>
+                  <label className="check-row">
+                    <input type="checkbox" checked={!!policy?.autoCloud} disabled={!cloud}
+                      onChange={e => void setOption("set_option", "auto_cloud", e.target.checked)} />
+                    <span>In Auto mode, let the cloud brain handle research and writing{cloud ? "" : " (set up a cloud brain first)"}</span>
+                  </label>
+                  <button className="small-action" disabled={!bridge} onClick={() => void loadStats()}>Show performance</button>
+                  {stats && <dl className="guide stats">
+                    <div><dt>CPU</dt><dd>{stats.cpu ?? "—"}%</dd></div>
+                    <div><dt>Memory</dt><dd>{stats.ram_used_gb ?? "—"} of {stats.ram_total_gb ?? "—"} GB</dd></div>
+                    <div><dt>GPU</dt><dd>{stats.gpu ?? "—"}% · {stats.vram_used_mb ?? "—"} of {stats.vram_total_mb ?? "—"} MB</dd></div>
+                    <div><dt>Battery</dt><dd>{stats.battery ?? "—"}%{stats.plugged ? " · plugged in" : ""}</dd></div>
+                    {stats.latency?.text != null && <div><dt>Last reply</dt><dd>
+                      {stats.latency.voice ? `heard in ${stats.latency.recognition} s · ` : ""}first text {stats.latency.text} s
+                      {stats.latency.sound != null ? ` · first sound ${stats.latency.sound} s` : ""}
+                    </dd></div>}
+                  </dl>}
+                  <p className="form-status" role="status">{setupStatus}</p>
+                </details>
                 <details className="speech-settings"><summary>Gesture guide</summary>
                   <dl className="guide">
                     {GESTURES.map(([sign, does]) => <div key={sign}><dt>{sign}</dt><dd>{does}</dd></div>)}
@@ -437,13 +527,21 @@ export default function UltronApp() {
               <dd style={{ color: chips[k].color }} title={chips[k].text}>{chips[k].text}</dd>
             </div>
           ))}
+          <div>
+            <dt>ACCESS</dt>
+            <dd title={policy?.accessHelp?.[policy.access]}>{accessName}</dd>
+          </div>
+          <div>
+            <dt>TASK</dt>
+            <dd title={currentStep?.title || task?.request}>{taskRunning ? (currentStep?.title || "working") : task ? (task.status === "done" ? "done" : task.status === "failed" ? "failed" : task.status === "cancelled" ? "stopped" : "idle") : "idle"}</dd>
+          </div>
         </dl>
       </main>
 
       {/* ——— right: conversation, switches, camera ——— */}
       <aside className="pane side">
         <section className="chat" aria-label="Conversation">
-          <h2><span>CONVERSATION</span><span>{String(msgs.filter(m => m.role !== "sys").length).padStart(2, "0")}</span></h2>
+          <h2><span>CONVERSATION{policy?.privateChat ? " · TEMPORARY" : ""}</span><span>{String(msgs.filter(m => m.role !== "sys").length).padStart(2, "0")}</span></h2>
           {captureUntil > now && <div className="capture-notice" role="status">Screen capture in {Math.ceil((captureUntil - now) / 1000)}s. Switch to your target window. Esc cancels.</div>}
           <div className="chat-log">
             {!msgs.length && <p className="panel-empty">Say “{settings?.wakeWord || "ultron"}, …”, hold an open palm, or press Ctrl + Space.</p>}
@@ -459,26 +557,47 @@ export default function UltronApp() {
           {toolStatus && <p className={`tool-current tool-${toolStatus.status}`} role="status" title={toolStatus.text}>
             {toolStatus.name} · {toolStatus.status === "running" ? "running" : toolStatus.status === "error" ? "failed" : "done"}
           </p>}
+          {task && task.steps.length > 0 && (
+            <div className={`task task-${task.status}`}>
+              <button className="task-head" aria-expanded={taskOpen} onClick={() => setTaskOpen(o => !o)}>
+                <span>{taskRunning ? "WORKING" : task.status === "done" ? "TASK DONE" : task.status === "failed" ? "TASK FAILED" : task.status === "cancelled" ? "TASK STOPPED" : "TASK"}</span>
+                <span>{task.steps.filter(s => ["done", "verified", "attempted"].includes(s.status)).length}/{task.steps.length} {taskOpen ? "▾" : "▸"}</span>
+              </button>
+              {taskOpen && <ol className="task-steps">
+                {task.steps.map((s, i) => (
+                  <li key={i} className={`step-${s.status}`} title={s.detail || undefined}>
+                    <span aria-hidden="true">{STEP_MARK[s.status] || "○"}</span>
+                    <span>{s.title}{STEP_NOTE[s.status] ? <small> · {STEP_NOTE[s.status]}</small> : null}</span>
+                  </li>
+                ))}
+              </ol>}
+              {taskRunning && <button className="task-stop" onClick={() => void api("stop")}>STOP TASK</button>}
+            </div>
+          )}
         </section>
 
         <section className="switches" aria-label="Systems">
-          {settings && <button className="computer-access" role="switch"
-            aria-label="Computer access" aria-checked={!!settings.toggles.computer}
-            disabled={!bridge || accessBusy} onClick={toggleAccess}
-            title="Allow supported actions in your Windows account. Freefall requires live consent. Press Esc twice to stop an active Freefall session.">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-              strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-4 0h8"/>
-              <path d="m8 10 3 3 5-6"/>
-            </svg>
-            <span className="access-label">Computer access
-              <small>{settings.toggles.computer ? "Apps, documents, screen & input" : "Allow desktop actions"}</small>
-            </span>
-            <span className="switch-state">{accessBusy ? "…" : settings.toggles.computer ? "ON" : "OFF"}</span>
-          </button>}
+          {settings && policy && (
+            <div className="access" role="radiogroup" aria-label="Computer access">
+              <p className="access-title">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                  strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-4 0h8"/>
+                </svg>
+                Computer access
+              </p>
+              <div className="access-levels">
+                {ACCESS.map(([id, label]) => (
+                  <button key={id} role="radio" aria-checked={policy.access === id} disabled={!bridge || accessBusy}
+                    title={policy.accessHelp?.[id]} onClick={() => void setAccess(id)}>{label}</button>
+                ))}
+              </div>
+              <p className="access-help">{policy.accessHelp?.[policy.access]}</p>
+            </div>
+          )}
           {accessError && <p className="access-error" role="alert">{accessError}</p>}
           {settings ? TOGGLES.map(([key, label, hint]) => (
-            <button key={key} role="switch" disabled={key === "mouse" && !settings.toggles.computer}
+            <button key={key} role="switch" disabled={(key === "mouse" && !["control", "advanced"].includes(policy?.access || "")) || (!!policy?.privacy && key !== "speak")}
               aria-checked={!!settings.toggles[key]} title={hint || undefined} onClick={() => toggle(key)}>
               <span>{key === "wake" ? `Wake word “${settings.wakeWord}”` : label}</span>
               <span className="switch-state">{settings.toggles[key] ? "ON" : "OFF"}</span>

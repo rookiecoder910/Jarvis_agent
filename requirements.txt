@@ -1,4 +1,4 @@
-# core (clap automation)
+# core audio and numerics
 sounddevice
 numpy
 scipy
@@ -26,3 +26,6 @@ croniter
 faster-whisper
 av<19
 pywin32; sys_platform == "win32"
+# Office drafts and exact volume (COM), system status readout
+comtypes; sys_platform == "win32"
+psutil

@@ -52,6 +52,27 @@ def next_run(kind, value, now=None):
     raise ValueError("Schedule type must be interval, daily, or cron.")
 
 
+def digest(rows, limit=1500, questions_only=False) -> str:
+    """Compress a conversation without a model call: each question with the first
+    sentence of its answer. Older exchanges are dropped first when it gets long."""
+    rows = [dict(r) for r in rows]
+    parts = []
+    for index, row in enumerate(rows):
+        if row["role"] != "user":
+            continue
+        question = " ".join(str(row["content"]).split())[:90]
+        if not question:
+            continue
+        gist = ""
+        if not questions_only and index + 1 < len(rows) and rows[index + 1]["role"] == "assistant":
+            answer = " ".join(str(rows[index + 1]["content"]).split())
+            gist = re.split(r"(?<=[.!?।])\s", answer, maxsplit=1)[0][:140]
+        parts.append(f"{question} — {gist}" if gist else question)
+    while len(parts) > 1 and sum(len(p) + 2 for p in parts) > limit:
+        parts.pop(0)
+    return "; ".join(parts)[:limit]
+
+
 class PersonalData:
     def __init__(self, path=None):
         self.path = path or os.path.join(os.path.dirname(__file__), "data", "ultron.sqlite3")
@@ -66,6 +87,13 @@ class PersonalData:
                 CREATE TABLE IF NOT EXISTS schedules (id INTEGER PRIMARY KEY AUTOINCREMENT, routine TEXT NOT NULL,
                     kind TEXT NOT NULL, value TEXT NOT NULL, next_run REAL NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
                     last_started REAL, last_status TEXT NOT NULL DEFAULT 'pending', last_result TEXT NOT NULL DEFAULT '');
+                CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, created REAL NOT NULL, request TEXT NOT NULL,
+                    intent TEXT NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS conversations (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL DEFAULT '',
+                    created REAL NOT NULL, updated REAL NOT NULL, summary TEXT NOT NULL DEFAULT '');
+                CREATE TABLE IF NOT EXISTS archive (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation INTEGER NOT NULL,
+                    role TEXT NOT NULL, content TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             """)
 
     @contextmanager
@@ -145,6 +173,115 @@ class PersonalData:
     def load_history(self):
         with self.connect() as db:
             return [dict(x) for x in db.execute("SELECT role,content FROM history ORDER BY id")]
+
+    # ── task ledger ──────────────────────────────────────────────
+    def save_task(self, snapshot):
+        with self.connect() as db:
+            db.execute("INSERT OR REPLACE INTO tasks(id,created,request,intent,status,data) VALUES (?,?,?,?,?,?)",
+                       (snapshot["id"], snapshot["created"], snapshot["request"][:2000], snapshot["intent"],
+                        snapshot["status"], json.dumps(snapshot, ensure_ascii=False)))
+            db.execute("DELETE FROM tasks WHERE id IN (SELECT id FROM tasks ORDER BY created DESC LIMIT -1 OFFSET 200)")
+
+    def recent_tasks(self, limit=20):
+        with self.connect() as db:
+            return [json.loads(row["data"]) for row in
+                    db.execute("SELECT data FROM tasks ORDER BY created DESC LIMIT ?", (int(limit),))]
+
+    # ── conversations ────────────────────────────────────────────
+    # `history` is always the conversation in progress (unchanged from earlier versions).
+    # Finished conversations move to `archive`, where they can be searched, reopened or deleted.
+    def _title(self, db):
+        row = db.execute("SELECT content FROM history WHERE role='user' ORDER BY id LIMIT 1").fetchone()
+        saved = db.execute("SELECT value FROM meta WHERE key='title'").fetchone()
+        return (saved["value"] if saved else "") or (row["content"][:60] if row else "")
+
+    def rename_current(self, title):
+        title = str(title).strip()[:80]
+        if not title:
+            raise ValueError("Give the conversation a name.")
+        with self.connect() as db:
+            db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('title',?)", (title,))
+
+    def new_conversation(self):
+        """Archive the conversation in progress and start an empty one. Returns the archived id or None."""
+        with self.connect() as db:
+            rows = list(db.execute("SELECT role,content FROM history ORDER BY id"))
+            if not rows:
+                return None
+            now = time.time()
+            ident = db.execute("INSERT INTO conversations(title,created,updated,summary) VALUES (?,?,?,?)",
+                               (self._title(db), now, now, digest(rows))).lastrowid
+            db.executemany("INSERT INTO archive(conversation,role,content) VALUES (?,?,?)",
+                           [(ident, r["role"], r["content"]) for r in rows])
+            db.execute("DELETE FROM history")
+            db.execute("DELETE FROM meta WHERE key='title'")
+            return ident
+
+    def conversations(self, query="", limit=50):
+        query = str(query or "").strip()
+        with self.connect() as db:
+            if query:
+                like = "%" + query.replace("%", "").replace("_", " ") + "%"
+                rows = db.execute("SELECT DISTINCT c.* FROM conversations c LEFT JOIN archive a ON a.conversation=c.id "
+                                  "WHERE c.title LIKE ? OR c.summary LIKE ? OR a.content LIKE ? ORDER BY c.updated DESC LIMIT ?",
+                                  (like, like, like, int(limit)))
+            else:
+                rows = db.execute("SELECT * FROM conversations ORDER BY updated DESC LIMIT ?", (int(limit),))
+            return [dict(r, messages=db.execute("SELECT count(*) FROM archive WHERE conversation=?", (r["id"],)).fetchone()[0])
+                    for r in list(rows)]
+
+    def conversation_messages(self, ident):
+        with self.connect() as db:
+            return [dict(r) for r in db.execute("SELECT role,content FROM archive WHERE conversation=? ORDER BY id", (int(ident),))]
+
+    def rename_conversation(self, ident, title):
+        title = str(title).strip()[:80]
+        if not title:
+            raise ValueError("Give the conversation a name.")
+        with self.connect() as db:
+            if not db.execute("UPDATE conversations SET title=? WHERE id=?", (title, int(ident))).rowcount:
+                raise ValueError("That conversation no longer exists.")
+
+    def delete_conversation(self, ident):
+        with self.connect() as db:
+            db.execute("DELETE FROM archive WHERE conversation=?", (int(ident),))
+            return db.execute("DELETE FROM conversations WHERE id=?", (int(ident),)).rowcount > 0
+
+    def open_conversation(self, ident):
+        """Make an archived conversation the one in progress (the current one is archived first)."""
+        messages = self.conversation_messages(ident)
+        if not messages:
+            raise ValueError("That conversation no longer exists.")
+        with self.connect() as db:
+            title = db.execute("SELECT title FROM conversations WHERE id=?", (int(ident),)).fetchone()["title"]
+        self.new_conversation()
+        with self.connect() as db:
+            db.executemany("INSERT INTO history(role,content) VALUES (?,?)",
+                           [(m["role"], m["content"]) for m in messages[-HISTORY_MESSAGES:]])
+            db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('title',?)", (title,))
+            db.execute("DELETE FROM archive WHERE conversation=?", (int(ident),))
+            db.execute("DELETE FROM conversations WHERE id=?", (int(ident),))
+        return messages
+
+    def recall(self, terms, limit=2, min_terms=1):
+        """Exchanges from archived conversations that share the most words with `terms`.
+        min_terms is how many different terms an exchange must contain to count."""
+        terms = sorted({t for t in terms if len(t) >= 3})[:8]
+        if not terms:
+            return []
+        with self.connect() as db:
+            rows = list(db.execute("SELECT id,conversation,role,content FROM archive ORDER BY id DESC LIMIT 4000"))
+        rows.reverse()
+        scored = []
+        for user, answer in zip(rows, rows[1:]):
+            if user["role"] != "user" or answer["role"] != "assistant" or user["conversation"] != answer["conversation"]:
+                continue
+            low = user["content"].casefold()
+            reply = answer["content"].casefold()
+            score = sum(2 for t in terms if t in low) + sum(1 for t in terms if t in reply)
+            if score >= 2 and sum(1 for t in terms if t in low or t in reply) >= min_terms:
+                scored.append((score, user["id"], user["content"][:450], answer["content"][:450]))
+        return [(q, a) for _, _, q, a in sorted(sorted(scored, reverse=True)[:limit], key=lambda row: row[1])]
 
     def save_routine(self, name, steps, apps):
         name = str(name).strip().lower()

@@ -47,7 +47,7 @@ def main():
             'model': MODEL, 'stream': False, 'think': False,
             'messages': [{'role': 'user', 'content': 'Read the code in this image. Reply with the code only.',
                           'images': [base64.b64encode(memory.getvalue()).decode()]}],
-            'options': {'num_ctx': 4096, 'num_predict': 96, 'temperature': 0}}, timeout=(10, 240))
+            'options': {'num_ctx': int(initial.get('brain', 'num_ctx') or 4096), 'num_predict': 96, 'temperature': 0}}, timeout=(10, 240))
         response.raise_for_status()
         answer = response.json().get('message', {}).get('content', '')
         if 'ORANGE42' not in re.sub(r'\W', '', answer).upper():
@@ -57,7 +57,7 @@ def main():
         response = requests.post(client.host+'/api/chat', json={
             'model': MODEL, 'stream': False, 'think': False, 'tools': [tool],
             'messages': [{'role': 'user', 'content': 'Use find_apps with query Brave to check which app is installed. Call the tool now.'}],
-            'options': {'num_ctx': 4096, 'num_predict': 128, 'temperature': 0}}, timeout=(10, 180))
+            'options': {'num_ctx': int(initial.get('brain', 'num_ctx') or 4096), 'num_predict': 128, 'temperature': 0}}, timeout=(10, 180))
         response.raise_for_status()
         message = response.json().get('message', {})
         calls = message.get('tool_calls') or [structured_call(message.get('content', ''), {'find_apps'})]

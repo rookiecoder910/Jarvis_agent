@@ -124,6 +124,9 @@ class UltronCore:
         self.ui = ui
         self.cfg = Config()
         self._migrate_config()
+        import ultron_policy
+        self.policy = ultron_policy.install(self.cfg)
+        self._last_task = None
         self.state = "offline"
         self.thinking = False
         self.capturing_voice = threading.Event()
@@ -144,6 +147,8 @@ class UltronCore:
         self._booted = False
         self._last_frame_t = 0.0
         self._logfile = None
+        self._voice_timing = None
+        self.last_latency = {}
 
         self.speaker = Speaker(self.cfg, on_state=self._on_speaking,
                                log=self.log, on_level=self.ui.level)
@@ -155,6 +160,7 @@ class UltronCore:
         self.brain.on_history_clear = self._clear_chat
         self.brain.on_fallback = lambda reason: self.msg("sys", f"{reason} Answering with the local model.")
         self.brain.on_tool = self._tool_event
+        self.brain.on_task = self._task_event
         for m in self.brain.history[-40:]:
             self._msg_seq += 1
             self._history_msgs.append({"id": f"m{self._msg_seq}", "role": "ultron" if m["role"] == "assistant" else "user", "text": m["content"]})
@@ -239,6 +245,8 @@ class UltronCore:
                 "wake": bool(self.cfg.get("speech", "wake_enabled", False)),
                 "speak": bool(self.cfg.get("voice", "enabled", True)),
             },
+            "policy": self.policy.snapshot(),
+            "automationStyle": (self.cfg.get("automation") or {}).get("style", "direct"),
             "models": models,
             "model": model if model in models or model == "auto" else model,
             "voices": voices,
@@ -254,9 +262,11 @@ class UltronCore:
     def input_devices():
         try:
             import sounddevice as sd
-            hosts = sd.query_hostapis()
-            return [{"id": i, "name": f"{d['name']} · {hosts[d['hostapi']]['name']}"}
-                    for i, d in enumerate(sd.query_devices()) if d["max_input_channels"] > 0]
+            from jarvis_mic import PORTAUDIO_LOCK
+            with PORTAUDIO_LOCK:      # the mic hub may be re-scanning devices after a dropout
+                hosts = sd.query_hostapis()
+                return [{"id": i, "name": f"{d['name']} · {hosts[d['hostapi']]['name']}"}
+                        for i, d in enumerate(sd.query_devices()) if d["max_input_channels"] > 0]
         except Exception:
             return []
 
@@ -288,6 +298,154 @@ class UltronCore:
         self._history_tools = [r for r in self._history_tools if r["id"] != event["id"]][-19:] + [event]
         self.ui.emit("tool", **event)
         self.log(f"{event['name']}: {event['status']} — {event['text']}", "red" if event["status"] == "error" else "gold")
+
+    def _policy(self):
+        import ultron_policy
+        policy = getattr(self, "policy", None)
+        return policy if policy is not None else ultron_policy.Policy(self.cfg)
+
+    def _task_event(self, snapshot):
+        self._last_task = snapshot
+        self.ui.emit("task", task=snapshot)
+
+    # ── access level, operating mode, privacy ─────────────────────
+    def _revoke(self):
+        """Access was lowered: stop work in progress and forget anything waiting to act."""
+        self.stop()
+        self.mouse_on = False
+        if self.gesture_thread:
+            self.gesture_thread.mouse_mode = False
+        self.brain._pending_document = self.brain._pending_github = None
+        workflows = getattr(self.brain, "workflows", None)
+        if workflows is not None:
+            workflows.pending = None
+        try:
+            from ultron_pointer import halo
+            halo.close()
+        except Exception:
+            pass
+
+    def set_access(self, level):
+        import ultron_policy
+        try:
+            order = ultron_policy.ACCESS
+            old = self.policy.access()
+            self.policy.set_access(str(level))
+        except (ValueError, OSError) as e:
+            return {"ok": False, "error": str(e)}
+        if order.index(level) < order.index(old):
+            self._revoke()
+        if level != "chat":
+            self.cfg.set("brain", "last_access", level)
+        if level != old:
+            self.msg("sys", "Computer access: " + ultron_policy.ACCESS_HELP[level])
+        self.push_settings()
+        return {"ok": True, "access": level}
+
+    def set_mode(self, mode):
+        try:
+            old = self.policy.mode()
+            self.policy.set_mode(str(mode))
+        except (ValueError, OSError) as e:
+            return {"ok": False, "error": str(e)}
+        if mode != old:
+            self.speaker.stop()
+            self.msg("sys", {"offline": "Offline mode. Local model, local speech recognition and the Windows voice only. No web lookups or cloud AI.",
+                             "auto": "Auto mode. Built-in commands and the local model first. Web lookups allowed. Cloud AI only if you enabled it for Auto in Setup.",
+                             "online": "Online mode. Your selected cloud brain answers, with the local model as fallback."}[mode])
+            self.chip("voice", self.speaker.engine_name.replace("Neural · ", ""), OK)
+        self.push_settings()
+        return {"ok": True, "mode": mode}
+
+    def set_privacy(self, on):
+        on = bool(on)
+        self.policy.set_privacy(on)
+        if on:
+            self.stop()
+            self.cfg.set("speech", "wake_enabled", False)
+            self.wake_stop.set()
+            self.voice_cancel.set()
+            self.mouse_on = False
+            self.cfg.set("gestures", "enabled", False)
+            self.stop_gestures()
+            self.msg("sys", "Privacy mode on. Microphone listening, wake word, camera, air mouse, cloud AI, the online voice and web lookups are off. "
+                            "Typed chat with the local model still works.")
+        else:
+            self.msg("sys", "Privacy mode off. Microphone, camera and wake word stay off until you switch them on again.")
+        self.chip("voice", self.speaker.engine_name.replace("Neural · ", ""), OK)
+        self.push_settings()
+        return {"ok": True, "privacy": on}
+
+    def set_private_chat(self, on):
+        self.policy.private_chat = bool(on)
+        self.msg("sys", "Temporary conversation: nothing from here on is saved to history." if on else "Conversation is being saved again.")
+        self.push_settings()
+        return {"ok": True}
+
+    def set_option(self, name, value):
+        try:
+            if name == "automation_style":
+                if value not in ("direct", "visible"):
+                    raise ValueError("Style must be direct or visible.")
+                self.cfg.set("automation", "style", value)
+            elif name == "auto_cloud":
+                self.cfg.set("routing", "auto_cloud", bool(value))
+            else:
+                raise ValueError("Unknown option.")
+        except (ValueError, OSError) as e:
+            return {"ok": False, "error": str(e)}
+        self.push_settings()
+        return {"ok": True}
+
+    def pointer_preview(self):
+        """Show the automation halo moving and pulsing. The real cursor is not moved or clicked."""
+        from ultron_pointer import preview
+        preview()
+        return {"ok": True}
+
+    def conversation_action(self, operation, payload=None):
+        payload = payload or {}
+        p = self.brain.personal
+        try:
+            if operation == "list":
+                return {"ok": True, "items": p.conversations(payload.get("query", ""))}
+            if operation == "new":
+                self.stop()
+                p.new_conversation()
+                self.brain.history.clear()
+                self.brain.workflows.clear()
+                self._clear_chat()
+                return {"ok": True, "items": p.conversations()}
+            if operation == "rename":
+                p.rename_conversation(payload["id"], payload["title"])
+            elif operation == "delete":
+                p.delete_conversation(payload["id"])
+            elif operation == "open":
+                self.stop()
+                messages = p.open_conversation(payload["id"])
+                self.brain.history[:] = [{"role": m["role"], "content": m["content"]} for m in messages][-400:]
+                self.brain.workflows.clear()
+                self._clear_chat()
+                for m in self.brain.history[-40:]:
+                    self.msg("ultron" if m["role"] == "assistant" else "user", m["content"])
+            elif operation == "read":
+                return {"ok": True, "messages": p.conversation_messages(payload["id"])[-60:]}
+            elif operation == "tasks":
+                return {"ok": True, "items": p.recent_tasks(15)}
+            else:
+                raise ValueError("Unknown conversation action.")
+            return {"ok": True, "items": p.conversations()}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def system_stats(self):
+        try:
+            import ultron_system
+            stats = ultron_system.stats()
+            stats["latency"] = dict(self.last_latency)     # last reply: seconds to first text / first sound
+            return {"ok": True, "stats": stats}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
 
     def _clear_chat(self):
         self._history_msgs.clear()
@@ -360,7 +518,14 @@ class UltronCore:
 
     def _reminder_loop(self):
         def notify(row):
-            text = f"Reminder #{row['id']}: {row['text']}"
+            late = time.time() - float(row["due"])
+            if late > 120:
+                # Ultron was closed or asleep when this fell due: say so instead of pretending it is on time.
+                when = _dt.datetime.fromtimestamp(row["due"])
+                stamp = when.strftime("%I:%M %p").lstrip("0") if late < 20 * 3600 else when.strftime("%d %b, %I:%M %p")
+                text = f"Missed reminder #{row['id']}, due at {stamp}: {row['text']}"
+            else:
+                text = f"Reminder #{row['id']}: {row['text']}"
             self.msg("ultron", text)
             self.log(text, "gold")
             self.say(text)
@@ -405,6 +570,8 @@ class UltronCore:
             self.ui.emit("log", **line)
         for m in self._history_msgs:
             self.ui.emit("msg", **m)
+        if self._last_task:
+            self.ui.emit("task", task=self._last_task)
         for event in self._history_tools:
             self.ui.emit("tool", **event)
         self.push_settings()
@@ -422,6 +589,7 @@ class UltronCore:
         if self._booted:
             return
         self._booted = True
+        threading.Thread(target=self._warm_speech, daemon=True, name="SpeechWarmUp").start()
         self.msg("sys", "SYSTEMS INITIALISING")
         self.log("⚙️  Booting U.L.T.R.O.N.", "cyan")
         threading.Thread(target=self._refresh_apps, daemon=True, name="AppDiscovery").start()
@@ -454,7 +622,8 @@ class UltronCore:
 
     def _start_mic(self) -> None:
         hub = MicHub(SAMPLE_RATE, CHUNK_SIZE, on_error=self._mic_error,
-                     device=self.cfg.get("speech", "device"))
+                     device=self.cfg.get("speech", "device"), on_status=self._mic_status,
+                     reconnect=bool(self.cfg.get("speech", "reconnect", True)))
         self.hub = hub
         hub.start()
         t0 = time.time()
@@ -478,6 +647,18 @@ class UltronCore:
             self.ui.emit("mic_level", value=min(1.0, hub.level * 30),
                          rms=round(hub.level, 5), floor=round(hub.noise_floor, 5))
             time.sleep(0.1)
+
+    def _mic_status(self, state: str, detail: str) -> None:
+        """The microphone dropped out after working, or came back. The hub retries by itself."""
+        if state == "lost":
+            self.voice_cancel.set()          # a recording in progress cannot finish
+            self.chip("mic", "reconnecting", WARN)
+            self.log("🎤 Microphone disconnected. Trying to reconnect…", "orange")
+            if self.state in ("listening", "recognizing"):
+                self.set_state("idle")
+        else:
+            self.chip("mic", "live", OK)
+            self.log(f"🎤 Microphone reconnected{': ' + detail if detail else ''}.", "green")
 
     def _mic_error(self, msg: str) -> None:
         self.hub = None
@@ -545,18 +726,25 @@ class UltronCore:
         self._msg_seq += 1
         mid = f"m{self._msg_seq}"
         view = {"started": False, "text": ""}
+        timing, self._voice_timing = getattr(self, "_voice_timing", None), None
+        timing = dict(timing or {}, sent=time.monotonic(), voice=bool(timing))
+        heard = self.speaker.on_audio = lambda: self._latency(timing, "sound")
 
         def on_token(tok: str):
             if not tok:
                 return
             if not view["started"]:
                 view["started"] = True
+                self._latency(timing, "text")
                 self.ui.emit("msg_start", id=mid)
             view["text"] += tok
             self.ui.emit("msg_tok", id=mid, text=tok)
 
         def on_done(_reply: str):
             self.thinking = False
+            self._latency(timing, "done")
+            if self.speaker.on_audio is heard and not self.speaker.is_busy():
+                self.speaker.on_audio = None      # nothing was spoken: the next sound belongs to another request
             if view["started"]:
                 self.ui.emit("msg_end", id=mid)
                 self._history_msgs = (self._history_msgs +
@@ -565,6 +753,30 @@ class UltronCore:
                 self.set_state("speaking" if self.speaker.is_busy() else "idle")
 
         self.brain.handle_async(text, on_start=lambda: None, on_token=on_token, on_done=on_done)
+
+    def _latency(self, timing: dict, mark: str) -> None:
+        """Record how long a reply took to appear and to be heard. For a spoken request the
+        clock starts when the user stopped talking, so recognition time is included."""
+        now = time.monotonic()
+        if mark in timing:
+            return
+        timing[mark] = now
+        start = timing.get("heard", timing["sent"])
+        report = {"voice": timing["voice"], "recognition": round(timing.get("stt", 0.0), 2)}
+        for key in ("text", "sound", "done"):
+            if key in timing:
+                report[key] = round(timing[key] - start, 2)
+        self.last_latency = report
+        # One line per spoken request: when the first sound plays, or at the end if nothing was spoken.
+        if timing["voice"] and not timing.get("logged") and (mark == "sound" or (mark == "done" and not self.speaker.is_busy())):
+            timing["logged"] = True
+            parts = [f"recognition {report['recognition']:.1f} s"]
+            if "text" in report:
+                parts.append(f"first text {report['text']:.1f} s")
+            if "sound" in report:
+                parts.append(f"first sound {report['sound']:.1f} s")
+            self.log("⏱ Voice latency after you stopped speaking: " + " · ".join(parts), "dim")
+        self.ui.emit("latency", **report)
 
     def _on_speaking(self, on: bool) -> None:
         if on:
@@ -576,6 +788,7 @@ class UltronCore:
         self.voice_cancel.set()
         self.schedule_cancel.set()
         self.index_cancel.set()
+        self.speaker.on_audio = None              # a stopped reply must not time the next thing Ultron says
         self.speaker.stop()
         self.brain.cancel()
         self.set_state("idle")
@@ -599,6 +812,10 @@ class UltronCore:
         self.voice_cancel = threading.Event()
         cancel = self.voice_cancel
         hub = self.hub
+        if hub.lost.is_set():
+            self.capturing_voice.clear()
+            self.log("🎤 The microphone is disconnected. I am trying to reconnect it.", "orange")
+            return
         self.set_state("listening")
         self.log("🎤 Listening…", "green")
 
@@ -616,8 +833,10 @@ class UltronCore:
                     self._voice_result(None, "No speech detected. Check the input meter, choose your microphone, or lower the speech threshold in Systems.")
                     return
                 self.set_state("recognizing")
+                heard = time.monotonic()
                 text = transcribe(audio, SAMPLE_RATE, sp.get("language", "en-IN"), options=sp)
                 if not cancel.is_set():
+                    self._voice_timing = {"heard": heard, "stt": time.monotonic() - heard}
                     self._voice_result(text, None if text else "Speech was recorded but not understood. Try again or check the recognition language.")
             except Exception as e:
                 if not cancel.is_set():
@@ -645,8 +864,7 @@ class UltronCore:
         stop = self.wake_stop
         hub = self.hub
         word = (self.cfg.get("speech", "wake_word") or "ultron").lower()
-        aliases = (r"(?:ultron|altron|अल्ट्रॉन|अल्ट्रोन|अल्ट्रन)" if word == "ultron" else re.escape(word))
-        pattern = re.compile(r"(?<!\w)" + aliases + r"(?!\w)", re.IGNORECASE)
+        import ultron_wake
 
         def loop():
             paused = False
@@ -657,7 +875,9 @@ class UltronCore:
                     self.log(message, "dim")
                     last_diagnostic = time.monotonic()
             while not stop.is_set():
-                if self.speaker.is_busy() or self.capturing_voice.is_set() or not self.hub:
+                # Also wait out the tail of Ultron's own voice (room echo, Bluetooth delay).
+                guard = float(self.cfg.get("speech", "echo_guard_seconds", 0.4) or 0)
+                if self.speaker.is_busy() or self.speaker.quiet_for() < guard or self.capturing_voice.is_set() or not self.hub or hub.lost.is_set():
                     if not paused:
                         diagnostic("Wake listener paused during spoken output or manual recording.")
                         paused = True
@@ -668,6 +888,7 @@ class UltronCore:
                     paused = False
                 sp = self.cfg.get("speech")
                 voice_generation = self.voice_cancel
+                began = time.monotonic()
                 try:
                     audio = record_utterance(hub, start_timeout=30, silence_seconds=0.5,
                                              max_seconds=sp.get("max_seconds", 12), cancel=stop,
@@ -678,9 +899,12 @@ class UltronCore:
                     if audio is None:
                         diagnostic("Wake: no speech detected. Check the microphone meter and input device in Systems.")
                         continue
-                    if self.speaker.is_busy() or self.capturing_voice.is_set():
+                    # Anything recorded while Ultron itself was talking is its own voice.
+                    if self.speaker.spoke_since(began - guard) or self.capturing_voice.is_set():
                         continue
+                    heard = time.monotonic()
                     text = transcribe(audio, SAMPLE_RATE, sp.get("language", "en-IN"), options=sp)
+                    stt = time.monotonic() - heard
                 except Exception as e:
                     self.log(f"Wake word: {e}", "red")
                     stop.wait(3)
@@ -690,13 +914,16 @@ class UltronCore:
                     continue
                 if stop.is_set() or self.capturing_voice.is_set() or voice_generation is not self.voice_cancel:
                     continue
-                m = pattern.search(text)
-                if not m:
+                if self.speaker.heard_self(text):
+                    diagnostic("Wake: ignored my own voice coming back through the microphone.")
+                    continue
+                found = ultron_wake.find(text, word, variants=bool(sp.get("wake_variants", True)))
+                if not found:
                     diagnostic(f"Wake: speech heard, but the name '{word}' was not recognized.")
                     continue
-                cmd = text[m.end():].lstrip(" ,.!?").strip()
-                if word == "ultron" and m[0].lower() != word:
-                    # A phonetic alias is accepted for document commands only.
+                cmd, kind = found
+                if kind == "loose":
+                    # A mis-heard name in the middle of a sentence is accepted for document commands only.
                     from ultron_dictation import parse
                     pending = getattr(getattr(self, "brain", None), "_pending_document", None)
                     if not parse(cmd) and not (pending and time.monotonic() < pending[0]):
@@ -704,6 +931,7 @@ class UltronCore:
                 self.log(f"Wake word detected: {word}", "green")
                 if cmd:
                     self.log(f"🗣️  “{text}”", "white")
+                    self._voice_timing = {"heard": heard, "stt": stt}
                     self.send_chat(cmd)
                 else:
                     self.say(f"Yes, {self.cfg.title}?")
@@ -820,15 +1048,16 @@ class UltronCore:
             return {"ok": False}
         old = self.cfg.get("brain", "allow_actions", True)
         try:
-            self.cfg.set("brain", "allow_actions", enabled)
+            if enabled:
+                self.cfg.set("brain", "allow_actions", True)
+                if self.cfg.get("brain", "access_level") == "chat":
+                    self.cfg.set("brain", "access_level", self.cfg.get("brain", "last_access", "control"))
+            else:
+                self.cfg.set("brain", "allow_actions", False)
         except OSError:
             return {"ok": False}
         if not enabled:
-            self.stop()
-            self.mouse_on = False
-            if self.gesture_thread:
-                self.gesture_thread.mouse_mode = False
-            self.brain._pending_document = self.brain._pending_github = None
+            self._revoke()
         if enabled != old:
             self.msg("sys", "Computer access on. Freefall still requires live consent." if enabled else
                      "Computer access off. Scheduled routines paused. Press Esc twice to stop an active Freefall session.")
@@ -836,11 +1065,15 @@ class UltronCore:
         return {"ok": True, "enabled": enabled}
 
     def set_toggle(self, name: str, on: bool) -> None:
+        if on and name in ("gestures", "mouse", "wake") and self._policy().privacy():
+            self.msg("sys", "Privacy mode is on. Turn it off before switching on the camera, air mouse or wake word.")
+            self.push_settings()
+            return
         if name == "gestures":
             self.cfg.set("gestures", "enabled", on)
             self.start_gestures() if on else self.stop_gestures()
         elif name == "mouse":
-            if on and not self.cfg.get("brain", "allow_actions", True):
+            if on and not self._policy().allows("pointer"):
                 self.push_settings()
                 return
             if on and not self.gesture_thread:
@@ -930,6 +1163,19 @@ class UltronCore:
         self.speaker.stop()
         self.say(f"Voice updated. Is this better, {self.cfg.title}?")
 
+    def _warm_speech(self) -> None:
+        """Load the offline speech model at start-up. Otherwise the first spoken command pays
+        for the load (about 3 s on the GPU here, against 0.5 s for later commands)."""
+        speech = dict(self.cfg.get("speech") or {})
+        if speech.get("engine") != "whisper":
+            return
+        try:
+            from jarvis_voice import transcribe
+            transcribe(np.zeros(SAMPLE_RATE // 2, dtype=np.float32), SAMPLE_RATE,
+                       speech.get("language", "en-IN"), options=speech)
+        except Exception as problem:
+            self.log(f"Speech model warm-up skipped: {str(problem)[:120]}", "dim")
+
     def configure_speech(self, device, min_rms, language, engine=None):
         with self._speech_lock:
             try:
@@ -1001,6 +1247,19 @@ class UltronCore:
             self.speaker.stop()
         except Exception:
             pass
+        try:
+            from ultron_pointer import halo
+            halo.close()
+        except Exception:
+            pass
+        try:
+            # Free the GPU memory this session took; never stops an Ollama Ultron did not start.
+            if self.cfg.get("brain", "unload_on_exit", True):
+                from jarvis_brain import OllamaClient
+                # Ownership is tracked per process, so this also works while a cloud brain is selected.
+                OllamaClient(self.cfg).release(stop_server=bool(self.cfg.get("brain", "stop_ollama_on_exit", False)))
+        except Exception:
+            pass
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -1032,6 +1291,30 @@ class Api:
 
     def set_computer_access(self, enabled):
         return self._core.set_computer_access(enabled)
+
+    def set_access(self, level):
+        return self._core.set_access(str(level))
+
+    def set_mode(self, mode):
+        return self._core.set_mode(str(mode))
+
+    def set_privacy(self, on):
+        return self._core.set_privacy(bool(on))
+
+    def set_private_chat(self, on):
+        return self._core.set_private_chat(bool(on))
+
+    def set_option(self, name, value):
+        return self._core.set_option(str(name), value)
+
+    def pointer_preview(self):
+        return self._core.pointer_preview()
+
+    def conversation_action(self, operation, payload=None):
+        return self._core.conversation_action(str(operation), payload)
+
+    def system_stats(self):
+        return self._core.system_stats()
 
     def set_model(self, name):
         self._core.set_model(str(name))

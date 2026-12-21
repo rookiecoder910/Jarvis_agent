@@ -20,15 +20,29 @@ class PointerHalo:
                 self.pulse_until = now + .19
             self.latest = (int(x), int(y), now)
             if not self.started:
-                threading.Thread(target=self._run, daemon=True, name="PointerHalo").start()
+                self._stop = threading.Event()
+                threading.Thread(target=self._run, args=(self._stop,), daemon=True, name="PointerHalo").start()
                 self.started = True
 
-    def _run(self):
+    def close(self):
+        """Remove the overlay window. A later show() creates a fresh one."""
+        with self._lock:
+            stop = getattr(self, "_stop", None)
+            if stop is not None:
+                stop.set()
+            self.started = False
+            self.latest = None
+
+    def _run(self, stop=None):
         try:
-            self._display()
+            self._display(stop)
         except Exception:
             # Optional pywin32 support must never interrupt gesture control.
             return
+        finally:
+            with self._lock:
+                if getattr(self, "_stop", None) is stop:
+                    self.started = False
 
     def _display(self, stop=None):
         import ctypes
@@ -61,7 +75,10 @@ class PointerHalo:
         try:
             while stop is None or not stop.is_set():
                 gui.PumpWaitingMessages()
-                x, y, stamp = self.latest
+                latest = self.latest
+                if latest is None:
+                    break
+                x, y, stamp = latest
                 now = time.monotonic()
                 age = now - stamp
                 if age >= .38:
@@ -134,3 +151,32 @@ class UltronMouse:
 
 
 mouse = UltronMouse()
+
+
+def preview(seconds=2.4):
+    """Overlay-only demonstration: the halo glides and pulses near the middle of the
+    primary screen. The real cursor is never moved or clicked."""
+    import math
+
+    def run():
+        try:
+            import ctypes
+            user = ctypes.windll.user32
+            width, height = user.GetSystemMetrics(0), user.GetSystemMetrics(1)
+        except Exception:
+            width, height = 1280, 720
+        cx, cy, radius = width // 2, height // 2, min(width, height) // 6
+        started = time.monotonic()
+        clicked = False
+        while True:
+            t = (time.monotonic() - started) / seconds
+            if t >= 1:
+                break
+            eased = t * t * (3 - 2 * t)
+            angle = eased * math.pi * 1.5
+            click = not clicked and t > .7
+            clicked = clicked or click
+            halo.show(cx + int(radius * math.cos(angle)), cy + int(radius * math.sin(angle) * .6), click=click)
+            time.sleep(.016)
+
+    threading.Thread(target=run, daemon=True, name="HaloPreview").start()

@@ -59,6 +59,12 @@
   Wake word (switches, right column):
     "Ultron, <command>"                -> e.g. "Ultron, play lofi beats"
     "Ultron"  (pause)                  -> replies "Yes, sir?" then listens
+  Near-misses of the name (Altron, Ultran, "ul tron") also wake it. A looser
+    match is accepted only for document commands. Turn this off with
+    "speech" -> "wake_variants": false in jarvis_config.json.
+  Ultron ignores its own voice, and reconnects by itself if the microphone
+    or headset drops. Setup -> Show performance -> "Last reply" shows how long the last
+    spoken request took.
 
 --------------------------------------------------------------------------
  4. HAND GESTURES  (HAND GESTURES on - hold each ~0.6 s)
@@ -182,4 +188,68 @@
   Claude means the desktop app; say "open Claude website" for the website.
   Opening Camera releases gesture tracking's webcam. Re-enable gestures later.
   Ambiguous app names require the full name; unknown names are not guessed.
+--------------------------------------------------------------------------
+10. DOCUMENTS ULTRON WRITES FOR YOU
+--------------------------------------------------------------------------
+  Ultron, open Notepad and write a short paragraph about artificial intelligence
+  Ultron, notepad kholo aur dosti par ek paragraph likho
+  Ultron, create a Word document about my internship
+  Ultron, create an Excel sheet with a monthly budget, five rows
+  Ultron, create a 3-slide presentation about solar energy
+  Follow-ups on the same document:
+    make it shorter / make it longer / rewrite it more formally
+    translate it to Hindi / isko hindi mein badlo
+    add another paragraph about costs / change the title to My Notes
+    save it as budget notes     (a copy goes to Documents; asks before replacing)
+  Exact words in quotes are typed as given; a topic is written for you.
+  Follow-ups on a sheet or a presentation Ultron created:
+    add a row for internet with 500 / rename the first column to Category
+    add another slide about storage batteries / delete the second slide
+    change the title to Sunshine Power / translate it to Hindi
+  Hinglish follow-ups:
+    isko thoda short kar do / isko professional bana do
+    usi file mein ek aur paragraph add karo / save kar do
+  Edits keep the language the document is already in unless you ask for
+  a translation. Hindi from the small local model can be rough.
+
+  EMAIL THROUGH GMAIL (uses the Gmail you are signed in to in the browser):
+    Ultron, send an email to rahul dot sharma at gmail dot com saying
+        I will be late tomorrow
+    Ultron, open Brave, go to Gmail and compose a mail to priya at
+        example dot com about the project deadline
+    Ultron, compose a leave mail            (asks who it is for)
+    Ultron, rahul at gmail dot com ko mail bhejo ki kal meeting hai
+    Say the address as "name at gmail dot com". "saying ..." sends your exact
+    words; "about ..." lets Ultron write the message.
+    Ultron opens the draft, reads back the address, subject and message, and
+    waits.  Then:   Ultron, send it      or      Ultron, cancel
+    It never sends without that "send it", and only while the draft is the
+    tab in front. Needs the CONTROL access level.
+
+--------------------------------------------------------------------------
+11. ACCESS LEVELS, MODES AND PRIVACY
+--------------------------------------------------------------------------
+  Computer access (right panel):
+    CHAT      talk only
+    READ      may look things up, read the screen and files
+    CONTROL   may open apps and sites, write documents, control media/windows
+    ADVANCED  also Freefall desktop tasks and coding agents
+  Top bar:  OFFLINE (nothing leaves the PC) / AUTO (local first) / ONLINE
+  Setup -> Privacy and automation: privacy mode, direct or visible typing,
+    pointer preview, "allow cloud in Auto".
+  STOP TASK appears on the running task; the red stop button also works.
+
+--------------------------------------------------------------------------
+12. HISTORY, MEDIA, WINDOWS AND SYSTEM
+--------------------------------------------------------------------------
+  History tab: search, open, rename or delete past conversations;
+    "Temporary" keeps the current conversation off disk.
+  Ultron can answer from an older conversation, e.g.
+    "remind me which telescope I bought"
+  pause the music / resume music / next track / previous track
+  set volume to 40 / what is the volume
+  switch to Brave / minimise this window / maximise this window / list windows
+  open downloads / open documents folder / find file budget
+  system status / battery / how much RAM is free
+  search GitHub for pandas  ->  open the first result  ->  now search for numpy
 ==========================================================================

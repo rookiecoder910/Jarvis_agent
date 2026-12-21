@@ -38,15 +38,33 @@ class HighPass:
         return flat.astype(np.float32).reshape(audio.shape)
 
 
+PORTAUDIO_LOCK = threading.Lock()   # device re-enumeration must not overlap a device query
+
+
 class MicHub(threading.Thread):
+    """Owns the microphone. If the device disappears after it was working (headset
+    switched off, USB mic unplugged, Bluetooth dropout) the hub keeps its subscribers
+    and reopens the stream with a growing delay, so the wake word and push-to-talk
+    resume by themselves once a microphone is back."""
+
+    RETRY_FIRST, RETRY_MAX = 1.0, 8.0
+    SAME_DEVICE_TRIES = 3        # then fall back to the Windows default microphone
+
     def __init__(self, sample_rate: int, chunk: int,
                  on_error: Optional[Callable[[str], None]] = None,
-                 device=None):
+                 device=None,
+                 on_status: Optional[Callable[[str, str], None]] = None,
+                 reconnect: bool = True):
         super().__init__(daemon=True, name="MicHub")
         self.sr = sample_rate
         self.chunk = chunk
         self.device = device
         self.on_error = on_error
+        self.on_status = on_status      # ("lost" | "live", detail), only after the first start
+        self.reconnect = reconnect
+        self.device_name = ""           # name of the device in use, once known
+        self.lost = threading.Event()   # set while the microphone is gone and being retried
+        self.reconnects = 0
         self._subs: list[queue.Queue] = []
         self._lock = threading.Lock()
         self._stop_evt = threading.Event()
@@ -84,41 +102,121 @@ class MicHub(threading.Thread):
     def stopped(self) -> bool:
         return self._stop_evt.is_set()
 
+    # ── device handling (overridden in tests) ────────────────────
+    def _backend(self):
+        import sounddevice as sd
+        return sd
+
+    def _open(self, sd, device):
+        return sd.InputStream(samplerate=self.sr, channels=1, dtype="float32",
+                              blocksize=self.chunk, device=device)
+
+    def _name_of(self, sd, device) -> str:
+        try:
+            with PORTAUDIO_LOCK:
+                info = sd.query_devices(device, "input") if device is None else sd.query_devices(device)
+            return str(info.get("name", ""))
+        except Exception:
+            return ""
+
+    def _rescan(self, sd) -> None:
+        """PortAudio lists devices once, at start-up. Re-initialise it so a headset
+        that reconnected (often under a new index) can be found again."""
+        try:
+            with PORTAUDIO_LOCK:
+                sd._terminate()
+                sd._initialize()
+        except Exception:
+            pass
+
+    def _find(self, sd, name: str):
+        """Index of the input device with this name, or None if it is not present."""
+        if not name:
+            return None
+        try:
+            with PORTAUDIO_LOCK:
+                devices = list(sd.query_devices())
+            for index, info in enumerate(devices):
+                if info.get("max_input_channels", 0) > 0 and str(info.get("name", "")) == name:
+                    return index
+        except Exception:
+            pass
+        return None
+
+    def _tell(self, state: str, detail: str = "") -> None:
+        if self.on_status:
+            try:
+                self.on_status(state, detail)
+            except Exception:
+                pass
+
     # ── capture loop ─────────────────────────────────────────────
+    def _pump(self, stream) -> None:
+        clean = HighPass(self.sr)
+        while not self._stop_evt.is_set():
+            audio, overflowed = stream.read(self.chunk)
+            if overflowed:
+                continue
+            audio = clean(audio)
+            self.level = float(np.sqrt(np.mean(audio ** 2)))
+            with self._lock:
+                self._levels.append(self.level)
+                subs = list(self._subs)
+            for q in subs:
+                try:
+                    q.put_nowait(audio.copy())
+                except queue.Full:
+                    try:
+                        q.get_nowait()
+                        q.put_nowait(audio.copy())
+                    except (queue.Empty, queue.Full):
+                        pass
+
     def run(self) -> None:
         try:
-            import sounddevice as sd
+            sd = self._backend()
         except Exception as e:  # pragma: no cover - import guard
             if self.on_error:
                 self.on_error(f"sounddevice not available: {e}")
             self._stop_evt.set()
             return
+        device, wanted, delay, failures = self.device, "", self.RETRY_FIRST, 0
         try:
-            with sd.InputStream(samplerate=self.sr, channels=1, dtype="float32",
-                                blocksize=self.chunk, device=self.device) as stream:
-                self.started_ok.set()
-                clean = HighPass(self.sr)
-                while not self._stop_evt.is_set():
-                    audio, overflowed = stream.read(self.chunk)
-                    if overflowed:
-                        continue
-                    audio = clean(audio)
-                    self.level = float(np.sqrt(np.mean(audio ** 2)))
-                    with self._lock:
-                        self._levels.append(self.level)
-                        subs = list(self._subs)
-                    for q in subs:
-                        try:
-                            q.put_nowait(audio.copy())
-                        except queue.Full:
-                            try:
-                                q.get_nowait()
-                                q.put_nowait(audio.copy())
-                            except (queue.Empty, queue.Full):
-                                pass
-        except Exception as e:
-            if self.on_error:
-                self.on_error(f"Microphone error: {e}")
+            while not self._stop_evt.is_set():
+                try:
+                    with self._open(sd, device) as stream:
+                        self.device_name = self._name_of(sd, device) or self.device_name
+                        if not wanted:
+                            wanted = self.device_name      # the microphone the user chose
+                        delay, failures = self.RETRY_FIRST, 0
+                        if self.lost.is_set():
+                            self.lost.clear()
+                            self.reconnects += 1
+                            self._tell("live", self.device_name)
+                        self.started_ok.set()
+                        self._pump(stream)
+                except Exception as e:
+                    if self._stop_evt.is_set():
+                        break
+                    if not self.started_ok.is_set() or not self.reconnect:
+                        # Never worked (wrong device, privacy setting): report, do not loop.
+                        if self.on_error:
+                            self.on_error(f"Microphone error: {e}")
+                        break
+                    self.level = 0.0
+                    if not self.lost.is_set():
+                        self.lost.set()
+                        self._tell("lost", str(e))
+                    failures += 1
+                    if self._stop_evt.wait(delay):
+                        break
+                    delay = min(delay * 2, self.RETRY_MAX)
+                    self._rescan(sd)
+                    found = self._find(sd, wanted)
+                    if found is not None:
+                        device = found                      # same microphone, possibly a new index
+                    elif failures >= self.SAME_DEVICE_TRIES:
+                        device = None                       # it is not coming back soon: Windows default
         finally:
             self._stop_evt.set()
 

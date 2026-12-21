@@ -290,16 +290,66 @@ class AgentTests(unittest.TestCase):
         self.assertIsNone(model.transcribe.call_args.kwargs["language"])
         self.assertIn("नमस्ते", text)
 
-    def test_wake_listener_accepts_ultron_and_ignores_jarvis(self):
+    def _wake_core(self, phrases, own_voice=(), spoke=None):
         from ultron import UltronCore
         core = UltronCore.__new__(UltronCore)
         core.cfg = self.cfg
         core.hub = Mock()
+        core.hub.lost.is_set.return_value = False
         core.wake_stop = threading.Event()
         core.capturing_voice = threading.Event()
         core.voice_cancel = threading.Event()
         core.speaker = Mock()
         core.speaker.is_busy.return_value = False
+        core.speaker.quiet_for.return_value = float("inf")
+        core.speaker.spoke_since.side_effect = spoke or (lambda _moment: False)
+        core.speaker.heard_self.side_effect = lambda text: text in own_voice
+        core.log = Mock()
+        delivered = threading.Event()
+        core.send_chat = Mock(side_effect=lambda _: delivered.set())
+        phrases = iter(phrases)
+        def transcript(*args, **kwargs):
+            try:
+                return next(phrases)
+            except StopIteration:
+                core.wake_stop.set()
+                return None
+        with patch("ultron.stt_available", return_value=True), patch("ultron.record_utterance", return_value=np.zeros(16000)), patch("ultron.transcribe", side_effect=transcript):
+            core.start_wake()
+            delivered.wait(2)
+            core.wake_stop.set()
+            core.wake_thread.join(2)
+        return core
+
+    def test_wake_listener_accepts_mis_heard_names_at_the_start_only(self):
+        core = self._wake_core(["I saw altron on tv", "voltron time", "Ultron online. All systems are under my control.",
+                                "Altron, Brave kholo"],
+                               own_voice=("Ultron online. All systems are under my control.",))
+        core.send_chat.assert_called_once_with("Brave kholo")       # earlier phrases, and Ultron's own voice, woke nothing
+        self.assertEqual(set(core._voice_timing), {"heard", "stt"})
+
+    def test_wake_listener_ignores_a_recording_that_overlapped_its_own_speech(self):
+        overlapped = iter([True, False])         # Ultron was talking during the first recording only
+        core = self._wake_core(["Ultron, what time is it"], spoke=lambda _moment: next(overlapped, False))
+        core.send_chat.assert_called_once_with("what time is it")
+        self.assertGreaterEqual(core.speaker.spoke_since.call_count, 2)   # the first recording was thrown away
+
+    def test_wake_listener_accepts_ultron_and_ignores_jarvis(self):
+        """The strict behaviour of earlier versions, kept behind speech.wake_variants = false."""
+        from ultron import UltronCore
+        self.cfg.set("speech", "wake_variants", False)
+        core = UltronCore.__new__(UltronCore)
+        core.cfg = self.cfg
+        core.hub = Mock()
+        core.hub.lost.is_set.return_value = False
+        core.wake_stop = threading.Event()
+        core.capturing_voice = threading.Event()
+        core.voice_cancel = threading.Event()
+        core.speaker = Mock()
+        core.speaker.is_busy.return_value = False
+        core.speaker.quiet_for.return_value = float("inf")
+        core.speaker.spoke_since.return_value = False
+        core.speaker.heard_self.return_value = False
         core.log = Mock()
         delivered = threading.Event()
         core.send_chat = Mock(side_effect=lambda _: delivered.set())

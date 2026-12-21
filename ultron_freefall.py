@@ -48,6 +48,11 @@ def _watch(proc, page):
 
 def launch(task: str, live: bool = False, *, local_desktop=False) -> str:
     global _process
+    import ultron_policy
+    try:
+        ultron_policy.require("freefall")   # model-driven mouse and keyboard: Advanced automation only
+    except ultron_policy.Denied as denied:
+        return str(denied)
     task = task.strip()
     if not task or len(task) > 2000 or "\x00" in task:
         return "Give a non-empty Freefall task of at most 2000 characters."

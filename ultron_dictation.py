@@ -87,16 +87,32 @@ def office_draft(name, text, cancel, create):
     return box.TextFrame.TextRange.Text == text
 
 
+last_document = None   # the document object behind the most recent verified write
+
+
+def take_last():
+    """Hand the last written document to the caller once, for follow-up edits."""
+    global last_document
+    doc, last_document = last_document, None
+    return doc
+
+
 def write(name, text, actions, cancel):
+    global last_document
+    last_document = None
     if cancel.is_set():
         return False
+    from ultron_editors import new_document
+    doc = new_document(name, actions.app, cancel)
     if name == "Notepad":
-        from ultron_notepad import write_blank
-        return write_blank(actions.app, cancel, text)
-    import pythoncom
-    import win32com.client
-    pythoncom.CoInitialize()
-    try:
-        return office_draft(name, text, cancel, win32com.client.DispatchEx)
-    finally:
-        pythoncom.CoUninitialize()
+        content = text
+    elif name == "Excel":
+        content = [[text]]
+    elif name == "PowerPoint":
+        content = [{"title": text, "bullets": []}]
+    else:
+        content = text
+    verified = bool(doc.write(content, cancel))
+    if verified:
+        last_document = doc
+    return verified

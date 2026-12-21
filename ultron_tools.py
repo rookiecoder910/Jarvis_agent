@@ -9,8 +9,12 @@ from ultron_retrieval import DocumentIndex, read_web, search_web, search_news
 
 
 class Tools:
-    def __init__(self, actions, personal, query, emit, cancel):
+    def __init__(self, actions, personal, query, emit, cancel, effects=None, workflows=None):
         self.actions, self.personal = actions, personal
+        self.workflows, self.query = workflows, query
+        # Side effects already carried out for this request. A retry or a switch of
+        # brain replays the stored result instead of acting a second time.
+        self.effects = effects if effects is not None else {}
         self.documents = DocumentIndex(personal)
         self.emit, self.cancel = emit, cancel
         self.sources = []
@@ -31,10 +35,22 @@ class Tools:
                 "run_routine": ("Run an existing saved routine by name, only when requested. Never invent a routine.", "name"),
             })
 
+        # Any brain (local, Gemini, OpenAI) can start an email this way when the request was
+        # worded in a way the built-in email command did not recognise. It only opens a draft.
+        if workflows is not None and re.search(r"\b(e-?mails?|mails?|gmail)\b", query, re.I):
+            self.names["draft_email"] = (
+                "Open a new Gmail draft in the user's browser with the recipient, subject and message filled in. "
+                "It does NOT send. Use it when the user asks to write, compose or send an email. 'to' must be one full "
+                "email address the user gave; if they gave none, ask them for it instead of calling this. "
+                "After it succeeds, tell the user the draft is open and that they can say \"send it\" or \"cancel\". "
+                "Never say the email was sent.", ("to", "subject", "body"))
+
     def schemas(self):
+        def keys(key):
+            return list(key) if isinstance(key, tuple) else [key]
         return [{"type": "function", "function": {"name": name, "description": desc,
-                "parameters": {"type": "object", "properties": {key: {"type": "string"}},
-                               "required": [key], "additionalProperties": False}}}
+                "parameters": {"type": "object", "properties": {k: {"type": "string"} for k in keys(key)},
+                               "required": keys(key), "additionalProperties": False}}}
                 for name, (desc, key) in self.names.items()]
 
     def execute(self, call):
@@ -54,14 +70,19 @@ class Tools:
             if isinstance(arg, str):
                 arg = json.loads(arg)
             key = self.names[name][1]
-            if not isinstance(arg, dict) or set(arg) != {key} or not isinstance(arg[key], str) or not 1 <= len(arg[key]) <= 2000:
-                raise ValueError(f"Expected exactly one text argument: {key}.")
+            wanted = key if isinstance(key, tuple) else (key,)
+            if (not isinstance(arg, dict) or set(arg) != set(wanted)
+                    or any(not isinstance(arg[k], str) or not 1 <= len(arg[k]) <= 2000 for k in wanted)):
+                raise ValueError("Expected exactly these text arguments: " + ", ".join(wanted) + ".")
             signature = (name, json.dumps(arg, sort_keys=True))
             if signature in self.seen:
                 raise ValueError("Repeated identical call blocked. Use the previous result or try a different query.")
             self.seen.add(signature)
-            value = arg[key].strip()
-            if name == "find_apps":
+            value = arg[key].strip() if not isinstance(key, tuple) else json.dumps(arg, sort_keys=True)
+            effect = (name, value.casefold())
+            if name in ("open_app", "open_url", "run_routine", "draft_email") and effect in self.effects:
+                result = dict(self.effects[effect], repeated="Already done for this request; not repeated.")
+            elif name == "find_apps":
                 result = self.actions.apps.search(value)[:40]
             elif name == "web_search":
                 result = search_web(value)
@@ -75,6 +96,10 @@ class Tools:
                 if not self.actions.app(value):
                     raise ValueError("App not found. Use find_apps or add an executable/voice alias in the Apps tab.")
                 result = {"message": f"Launch requested for {value}; window state has not been verified."}
+            elif name == "draft_email":
+                browser = re.search(r"\b(brave|chrome|edge|firefox)\b", self.query, re.I)
+                result = {"message": self.workflows.draft_for_tool(arg["to"], arg["subject"], arg["body"],
+                                                                   browser[1].capitalize() if browser else "", self.cancel)}
             elif name == "open_url":
                 from ultron_retrieval import public_url
                 self.actions.open_url(public_url(value))
@@ -84,6 +109,8 @@ class Tools:
                 if not text.startswith("Ran "):
                     raise ValueError(text)
                 result = {"message": text}
+            if name in ("open_app", "open_url", "run_routine", "draft_email"):
+                self.effects.setdefault(effect, dict(result))
             if isinstance(result, list):
                 for item in result:
                     source = item.get("source", "")

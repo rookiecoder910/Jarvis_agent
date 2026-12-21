@@ -88,6 +88,9 @@ class Harness:
         payload = payload or {}
         if not isinstance(payload, dict):
             return {"ok": False, "error": "Expected a Harness request object."}
+        import ultron_policy
+        if operation not in ("status", "sessions") and not ultron_policy.allows("harness"):
+            return {"ok": False, "error": "Harness tasks need the Advanced automation access level. Change it under Computer access."}
         if not self.lock.acquire(blocking=False):
             return {"ok": False, "error": "Another Harness request is running. Wait for its result."}
         try:
