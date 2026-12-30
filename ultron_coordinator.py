@@ -93,8 +93,9 @@ class Coordinator:
         progress=turn.progress if turn else (0,0)
         event=dict(kind='activity',mode=mode,owner=owner,progress=progress,label=LABELS[mode],
                    presenter='Luna' if turn and turn.luna else 'Ultron')
-        if self.send and event!=self.last_event:
-            self.send(event)
+        if event!=self.last_event:
+            if self.send:
+                self.send(event)
             self.last_event=event
 
     def begin(self,text,luna):

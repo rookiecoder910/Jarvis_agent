@@ -1163,6 +1163,8 @@ class Brain:
         return getattr(getattr(request,"turn",None),"luna",getattr(request,"luna",False))
 
     def _say(self, text: str) -> None:
+        if getattr(getattr(self._cancel, "turn", None), "mobile", False) is True:
+            return  # The phone plays the reply through its local audio session.
         if self.speaker and text and not self._cancel.is_set():
             if self._luna_turn():
                 self.speaker.say(text,luna=True)

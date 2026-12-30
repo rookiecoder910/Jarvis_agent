@@ -807,6 +807,7 @@ class UltronCore:
             return
         self.msg("user", text)
         text,luna = route(text,luna or reply is not None)
+        mobile = getattr(reply, "mobile", False) is True
         command = BANTER.fullmatch(text)
         if command:
             choice = command[1].lower()
@@ -837,12 +838,13 @@ class UltronCore:
             self.msg("ultron",info)
             if reply:
                 reply("done",info)
-            if self.cfg.get("voice","enabled",True):
+            if not mobile and self.cfg.get("voice","enabled",True):
                 self.speaker.say(info,luna=luna)
             if self.state in ("listening","recognizing"):
                 self.set_state("thinking" if self.thinking else "idle")
             return
         turn = self.coordinator.begin(text,luna)
+        turn.mobile = mobile
         self.speaker.stop()
         self.brain.cancel()
         self.set_state("thinking")
@@ -850,7 +852,7 @@ class UltronCore:
         if turn.luna and turn.executor=="Ultron":
             if reply:
                 reply("notice","I’ve passed this to Ultron. I’ll report back here.")
-            if self.cfg.get("voice","enabled",True):
+            if not mobile and self.cfg.get("voice","enabled",True):
                 self.speaker.say("I'll ask Ultron to work on that.",luna=True)
         self._msg_seq += 1
         mid = f"m{self._msg_seq}"
@@ -1602,6 +1604,10 @@ def main():
     url = serve_ui()
     ui = UiBridge()
     core = UltronCore(ui)
+    mobile_code = os.environ.pop("ULTRON_MOBILE_PAIR", "")
+    if mobile_code:
+        import ultron_mobile
+        core.mobile_server = ultron_mobile.serve(core, mobile_code)
     api = Api(core, ui)
     kw = dict(js_api=api, width=1440, height=900, min_size=(1100, 700),
               background_color="#000000", text_select=True)
