@@ -38,6 +38,16 @@ def _aliases(word: str) -> str | None:
     return None              # a custom wake word is matched exactly
 
 
+LUNA_HANDOFF = re.compile(r"\s*(?:ha|hey)\s*luna[,!.: -]+take\s*over[.!? ]*", re.I)
+
+def luna_command(text):
+    """Only a direct greeting at the start of speech wakes Luna."""
+    if LUNA_HANDOFF.fullmatch(text or ""):
+        return "take over"
+    match = re.match(r"^\s*(?:hey[\s,!.:-]+luna|हे[\s,]+लूना)(?!\w)[\s,.:;!?।-]*",text or "",re.I)
+    return text[match.end():].strip() if match else None
+
+
 def find(text: str, word: str = "ultron", variants: bool = True):
     """Look for the wake name in recognised speech.
 

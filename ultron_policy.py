@@ -63,7 +63,9 @@ class Policy:
             self.require("freefall")
             if self.privacy():
                 raise Denied("Turn off privacy mode before granting screen control.")
-            self._grant = (self._scope(), provider)
+            scope = self._scope()
+            if self._grant != (scope, provider):
+                self._grant = (scope, provider)
 
     def revoke_control(self):
         with self._lock:
@@ -88,6 +90,8 @@ class Policy:
         if level not in ACCESS:
             raise ValueError("Access level must be chat, read, control or advanced.")
         with self._lock:
+            if level == self.access():
+                return level
             self.cfg.set("brain", "access_level", level)
             # The older on/off flag stays truthful for code and tests that read it.
             self.cfg.set("brain", "allow_actions", level != "chat")
@@ -117,6 +121,8 @@ class Policy:
     def set_mode(self, mode: str) -> str:
         if mode not in MODES:
             raise ValueError("Mode must be offline, auto or online.")
+        if mode == self.mode() and self.cfg.get("mode") == mode:
+            return mode
         self.cfg.data["mode"] = mode
         self.cfg.save()
         self._changed()
@@ -126,6 +132,8 @@ class Policy:
         return bool((self.cfg.get("privacy") or {}).get("enabled", False))
 
     def set_privacy(self, on: bool) -> bool:
+        if bool(on) == self.privacy():
+            return bool(on)
         self.cfg.set("privacy", "enabled", bool(on))
         self._changed()
         return bool(on)

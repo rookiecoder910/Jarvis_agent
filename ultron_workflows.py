@@ -75,10 +75,35 @@ def language_note(text: str, instruction: str = "") -> str:
 REFUSAL = re.compile(r"^(?:i(?:'m| am) (?:sorry|unable)|i can(?:'|no)t|as an ai|sorry,? (?:but )?i)", re.I)
 
 
+def table_range(text):
+    """Only standalone multiplication requests, never quoted dictation or other apps."""
+    ask = re.sub(POLITE, "", strip_wake(text), flags=re.I).lower().strip(" .!?")
+    ask = re.sub(r"^(?:open notepad(?: and|,)? |notepad (?:me|mein|m) )", "", ask)
+    ask = re.sub(r" (?:in|on) notepad$", "", ask)
+    ask = re.sub(r"^(?:write|type|show|generate|create|print|list) (?:the )?", "", ask)
+    ask = re.sub(r" (?:likho|likh do|likh dena)$", "", ask)
+    numbers = r"(\d{1,3})\s*(?:to|through|se|[-–])\s*(\d{1,3})"
+    noun = r"(?:(?:multiplication|times) )?tables?"
+    match = (re.fullmatch(noun + r" (?:(?:from|of|for) )?" + numbers, ask)
+             or re.fullmatch(numbers + r"(?: tak)?(?: ke| ka| ki)? " + noun, ask))
+    if match:
+        return tuple(map(int, match.groups()))
+
+
+def multiplication_tables(first, last):
+    return "\n\n".join(
+        f"Table of {n}\n" + "\n".join(f"{n} x {i} = {n * i}" for i in range(1, 11))
+        for n in range(first, last + 1)
+    )
+
+
 def parse_request(text):
     """A request to put content into a document: {app, mode, brief, slides} or None.
     mode is 'literal' (exact words given) or 'generate' (Ultron writes the content)."""
     ask = re.sub(POLITE, "", strip_wake(text), flags=re.I).strip()
+    bounds = table_range(ask)
+    if bounds:
+        return {"app": "Notepad", "mode": "tables", "brief": ask, "bounds": bounds}
     made = re.fullmatch(
         r"(?:create|make|draft|prepare|write|generate|bana(?:o| do)?)\s+(?:me\s+)?(?:a|an|one|ek)?\s*(?:new\s+)?"
         r"(?:(?P<count>\d+|one|two|three|four|five|six|seven|eight|nine|ten)[\s-]*slides?\s+)?"
@@ -193,6 +218,8 @@ def parse_office_edit(text):
 
 class Workflows:
     def __init__(self, brain):
+        from ultron_app_context import AppContext
+        self.apps = AppContext()
         self.brain = brain
         self.doc = None
         self.doc_at = 0.0
@@ -202,6 +229,7 @@ class Workflows:
 
     # ── context ──────────────────────────────────────────────────
     def clear(self) -> None:
+        self.apps.clear()
         self.doc, self.browser, self.pending, self.last_result = None, None, None, ""
 
     def active_doc(self):
@@ -217,7 +245,8 @@ class Workflows:
     def context(self) -> dict:
         pending = self.pending if self.pending and time.monotonic() < self.pending["expires"] else None
         doc, browser = self.active_doc(), self.active_browser()
-        return {"document": {"app": doc.app, "title": doc.title} if doc else None,
+        return {"app": self.apps.recent() or None,
+                "document": {"app": doc.app, "title": doc.title} if doc else None,
                 "browser": {k: browser[k] for k in ("browser", "site", "query", "opened")} if browser else None,
                 "pending": pending["kind"] if pending else None}
 
@@ -495,12 +524,28 @@ class Workflows:
         app, brief = request["app"], request["brief"]
         run.task.intent, run.task.app = "document_create", app
         literal = request["mode"] == "literal"
-        run.plan("Understood request", "Prepared the content", f"Opened a new {app} document", "Wrote the content", "Verified the result")
+        tables = request["mode"] == "tables"
+        if tables and not 1 <= request["bounds"][0] <= request["bounds"][1] <= 100:
+            return "Please give an increasing table range between 1 and 100."
+        early = app == "Notepad" and not literal and (tables or self._visible())
+        prepare, launch = "Prepared the content", f"Opened a new {app} document"
+        run.plan("Understood request", *((launch, prepare) if early else (prepare, launch)),
+                 "Wrote the content", "Verified the result")
         with run.step("Understood request") as step:
             step.done(("Exact text" if literal else "Write: " + brief)[:120] + f" → {app}")
         ultron_policy.require("type")
-        with run.step("Prepared the content") as step:
-            if literal:
+        def open_document():
+            with run.step(launch, "launch") as step:
+                document = run.once(("doc", app, run.task.id), lambda: new_document(app, self.brain.actions.app, run.cancel))
+                step.done(document.title)
+                return document
+
+        doc = open_document() if early else None
+        with run.step(prepare) as step:
+            if tables:
+                content = multiplication_tables(*request["bounds"])
+                step.done("Calculated multiplication tables locally")
+            elif literal:
                 if app == "PowerPoint":
                     content = [{"title": brief[:120], "bullets": []}]
                 elif app == "Excel":
@@ -522,11 +567,10 @@ class Workflows:
             if doc is None and verified:
                 return f"I wrote and verified the text in {app}. It is still unsaved."
         else:
-            with run.step(f"Opened a new {app} document", "launch") as step:
-                doc = run.once(("doc", app, run.task.id), lambda: new_document(app, self.brain.actions.app, run.cancel))
-                step.done(doc.title)
+            if doc is None:
+                doc = open_document()
             with run.step("Wrote the content", "type") as step:
-                verified = run.once(("write", run.task.id), lambda: self._write(doc, app, content, run))
+                verified = run.once(("write", run.task.id), lambda: self._write(doc, app, content, run, tables=tables))
                 if verified is None:
                     raise Cancelled("Stopped.")
                 step.done()
@@ -540,15 +584,18 @@ class Workflows:
         if not verified:
             return f"I wrote to {app} but could not verify the result. Please check the document before asking again; I will not retry on my own."
         what = "your text" if literal else self._describe(app, content)
+        if tables:
+            first, last = request["bounds"]
+            what = f"tables {first} to {last} (x1 to x10)"
         return f"Done. I wrote {what} in {app} and verified it. It is unsaved; say \"save it as <name>\" to keep a copy."
 
-    def _write(self, doc, app, content, run):
-        if app == "Notepad" and self._visible():
-            ok = doc.write(content, run.cancel, visible=True, on_caret=self._caret())
+    def _write(self, doc, app, content, run, *, tables=False):
+        if app == "Notepad" and (tables or self._visible()):
+            ok = doc.write(content, run.cancel, visible=True, expect="", by_line=tables, on_caret=self._caret())
             if not ok and run.cancel.is_set():
                 return None
             return ok
-        return doc.write(content, run.cancel)
+        return doc.write(content, run.cancel, visible=self._visible(), progress=run.activity)
 
     def _generate(self, app, brief, slides, run):
         if app == "Excel":
@@ -761,7 +808,8 @@ class Workflows:
                     content = parse_slides(text, 20)
             step.done(self._describe(doc.app, content))
         with run.step("Updated the same document", "type") as step:
-            ok = run.once(("rewrite", run.task.id), lambda: doc.write(content, run.cancel, expect=base))
+            ok = run.once(("rewrite", run.task.id), lambda: doc.write(content, run.cancel, expect=base,
+                                                                         visible=self._visible(), progress=run.activity))
             step.done()
         self.doc_at = time.monotonic()
         with run.step("Verified the result") as step:
@@ -828,7 +876,7 @@ class Workflows:
             doc = run.once(("doc", app, run.task.id), lambda: new_document(app, self.brain.actions.app, run.cancel))
             step.done(doc.title)
         with run.step("Wrote the summary", "type"):
-            ok = run.once(("write", run.task.id), lambda: doc.write(text, run.cancel))
+            ok = run.once(("write", run.task.id), lambda: self._write(doc, app, text, run))
         self.adopt(doc)
         with run.step("Verified the result") as step:
             if not ok:

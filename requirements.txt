@@ -29,3 +29,8 @@ pywin32; sys_platform == "win32"
 # Office drafts and exact volume (COM), system status readout
 comtypes; sys_platform == "win32"
 psutil
+# Shared Windows system media sessions (all registered players)
+winrt-Windows.Media.Control; sys_platform == "win32"
+winrt-Windows.Media; sys_platform == "win32"
+winrt-Windows.Foundation; sys_platform == "win32"
+winrt-Windows.Foundation.Collections; sys_platform == "win32"

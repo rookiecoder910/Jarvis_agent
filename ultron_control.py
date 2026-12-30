@@ -99,6 +99,7 @@ class Session:
 
     def wait(self, planner, run, notice, on_token):
         seen = set()
+        activity = None
         authorized = self.grant is not None and self.grant[1] == (planner["cloud"] or "Local")
         while self.proc.poll() is None:
             if authorized and (self.policy is not ultron_policy.current or self.policy.control_grant() is not self.grant):
@@ -115,9 +116,15 @@ class Session:
                     run.note("Session access active", "done", self.grant[1])
                 else:
                     run.note("Waiting for live consent", "attempted", notice)
+                    run.activity("Waiting for approval")
                     on_token(notice + "\n")
             if state == "running" and state not in seen:
                 run.note("Live control authorized", "done")
+            code = self.page[10]
+            if state == "running" and activity != code:
+                activity = code
+                run.activity({1: "Moving pointer", 2: "Clicking", 3: "Typing", 4: "Scrolling",
+                              5: "Dragging", 6: "Pressing keys", 7: "Waiting for approval"}.get(code, "Checking screen"))
             seen.add(state)
             self.cancel.wait(.05)
         if self.cancel.is_set():
@@ -131,17 +138,18 @@ class Session:
 _OUTCOMES = {
     "done": ("done", "Ultron’s desktop engine reported completion. I haven’t independently verified the result."),
     "unverified": ("failed", "I couldn’t verify the desktop result. Check the screen before retrying."),
-    "asked": ("needs_input", "Computer control needs more information. Check the console and give me a new instruction."),
+    "asked": ("needs_input", "Computer control needs more information. Please give me a more specific instruction."),
     "max_turns": ("failed", "Computer control reached its step limit. The task is incomplete."),
     "stuck": ("failed", "Computer control stopped making progress. Check the screen before retrying."),
     "timeout": ("failed", "Computer control timed out. The result is unverified."),
+    "consent_timeout": ("failed", "Could not verify session access with Ultron. No desktop actions ran."),
     "declined": ("cancelled", "Live control declined. No desktop actions ran."),
     "stopped": ("cancelled", "Computer control was interrupted. Check the screen for partial changes."),
     "cancelled": ("cancelled", "Stop requested. If a prompt is still open, close it. Esc twice interrupts desktop input."),
 }
 
 
-def execute(brain, task, run, on_token):
+def execute(brain, task, run, on_token, *, preview=False):
     """Own the request until the executor returns. Never replay a partial run."""
     run.task.intent = "desktop_control"
     status = "failed"
@@ -149,16 +157,18 @@ def execute(brain, task, run, on_token):
         with run.step("Ultron Computer Control", "freefall") as step:
             if not brain.cfg.get("brain", "allow_actions", True):
                 raise ultron_policy.Denied("Computer actions are disabled.")
-            planner = engine.choose_planner(brain.cfg)
+            planner = engine.LOCAL_PLANNER if preview else engine.choose_planner(brain.cfg)
             session = Session(run.cancel)
             try:
-                notice = engine.launch(task, live=True, planner=planner, session=session)
+                notice = engine.launch(task, live=not preview, planner=planner, session=session)
                 if session.proc is None:
                     reply = notice
                 else:
                     state = session.wait(planner, run, notice, on_token)
                     status, reply = _OUTCOMES.get(state, ("failed",
-                        "No confirmed desktop result. Check the console and the Windows engine version before retrying."))
+                        "No confirmed desktop result. Check the engine and model before retrying."))
+                    if preview:
+                        reply = f"Freefall dry run ({state}). No mouse or keyboard input was sent."
             finally:
                 session.close()
             if status == "failed":

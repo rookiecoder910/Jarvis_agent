@@ -51,6 +51,24 @@ class ComputerControl(Base):
         self.brain.cancel()
         return self.brain.handle(text, on_start=Mock(), on_token=self.tokens.append, on_done=Mock())
 
+    def test_bar_preview_is_local_and_never_live(self):
+        self.states = ["running", "done"]
+        reply = self.ask("Freefall dry run click Save")
+        self.assertIn("No mouse or keyboard input", reply)
+        argv = self.start.call_args.args[0]
+        self.assertIn("--dry-run", argv)
+        self.assertNotIn("--live", argv)
+        self.assertIn("ollama:qwen3.5:4b", argv)
+        self.assertEqual(self.start.call_args.kwargs["creationflags"], subprocess.CREATE_NO_WINDOW)
+
+    def test_live_bar_uses_ollama_and_dialogs(self):
+        self.ask("Freefall live scroll down")
+        argv = self.start.call_args.args[0]
+        self.assertIn("ollama:qwen3.5:4b", argv)
+        self.assertEqual(argv[argv.index("--decider") + 1], "local")
+        self.assertEqual(self.start.call_args.kwargs["env"]["ULTRON_DIALOGS_V1"], "1")
+        self.assertEqual(self.start.call_args.kwargs["creationflags"], subprocess.CREATE_NO_WINDOW)
+
     def test_entire_goal_in_one_session_no_partial_launch(self):
         for text in ("Open Canva and create five slides about AI", "In Figma, select the top layer",
                      "Fill this form with the sample data", "Open Krita, draw a circle and resize it",
@@ -59,7 +77,7 @@ class ComputerControl(Base):
             self.tokens.clear()
             reply = self.ask("Altron, " + text)
             self.assertIn("reported completion", reply, text)
-            self.assertIn("Type live", self.tokens[0])
+            self.assertIn("Review the Ultron control dialog", self.tokens[0])
             self.start.assert_called_once()
             argv = self.start.call_args.args[0]
             self.assertIn("--text=" + text, argv)
@@ -127,19 +145,32 @@ class ComputerControl(Base):
         with self.assertRaises(ultron_policy.Denied):
             self.policy.grant_control("Local")
 
+    def test_reselecting_current_settings_keeps_same_grant(self):
+        self.policy.set_mode("online")
+        self.policy.grant_control("Local")
+        grant = self.policy.control_grant()
+        self.policy.set_access("advanced")
+        self.policy.set_mode("online")
+        self.policy.set_privacy(False)
+        self.policy.grant_control("Local")
+        self.assertIs(self.policy.control_grant(), grant)
+        self.ask("Freefall live scroll down")
+        self.assertEqual(self.page[9], 1)
+        self.assertFalse(self.tokens[:-1])
+
     def test_multiple_requests_one_grant_no_action_approval_flags(self):
         self.policy.grant_control("Local")
         for ask in ("Scroll down", "Move the pointer on this page"):
             self.ask(ask)
             self.assertEqual(self.page[9], 1)
             self.assertFalse({"--yes-live", "--no-confirm", "--no-tap"}.intersection(self.start.call_args.args[0]))
-        self.assertNotIn("Type live", "".join(self.tokens))
+        self.assertNotIn("Review the Ultron control dialog", "".join(self.tokens))
         self.policy.revoke_control()
         self.ask("Scroll up")
         self.assertEqual(self.page[9], 2)
-        self.assertIn("Type live", "".join(self.tokens))
+        self.assertIn("Review the Ultron control dialog", "".join(self.tokens))
 
-    def test_scope_mismatch_forces_console(self):
+    def test_scope_mismatch_forces_prompt(self):
         self.policy.grant_control("Google")
         self.ask("Scroll down")
         self.assertEqual(self.page[9], 2)

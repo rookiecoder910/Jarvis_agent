@@ -23,8 +23,8 @@ DEFAULTS: dict = {
     "privacy": {"enabled": False},
     "routing": {"auto_cloud": False},       # Auto mode may use the cloud brain for hard requests
     "ui": {"floating_bar": True},           # small always-on-top bar while another program is in front
-    "freefall": {"planner": "auto"},        # screen agent's model: auto | local | brain (see ultron_freefall.choose_planner)
-    "automation": {"style": "direct"},      # direct | visible (word-by-word typing with a pointer halo)
+    "freefall": {"planner": "local"},        # screen agent's model: auto | local | brain (see ultron_freefall.choose_planner)
+    "automation": {"style": "visible"},      # direct | visible (word-by-word typing with a pointer halo)
     "assistant_name": "Ultron",
     "user_title": "sir",
 
@@ -34,6 +34,7 @@ DEFAULTS: dict = {
     # en-GB-RyanNeural is the closest stock voice to the films' JARVIS
     # (calm, British, male). A slightly lowered pitch helps.
     "voice": {
+        "banter": True,
         "enabled": True,                 # spoken replies on/off
         "engine": "edge",
         "edge_voice": "en-US-ChristopherNeural",

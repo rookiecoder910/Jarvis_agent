@@ -67,6 +67,304 @@ class FeatureTests(unittest.TestCase):
             self.assertFalse(core.set_computer_access(True)["ok"])
         self.assertFalse(self.cfg.get("brain", "allow_actions"))
 
+    def send_text(self, text):
+        tokens, finished = [], []
+        answer = self.brain.handle(text, on_start=lambda: None, on_token=tokens.append, on_done=finished.append)
+        self.assertEqual(finished, [answer])
+        self.assertEqual("".join(tokens), answer)
+        return answer
+
+    def test_literal_notepad_phrases(self):
+        from ultron_dictation import parse
+        for prompt in ("Type this in Notepad: Go Blue!", "Open Notepad and write this: Go Blue!",
+                       "Write the following into Notepad: Go Blue!"):
+            self.assertEqual(parse(prompt), ("Notepad", "Go Blue!"))
+        self.assertEqual(parse('Type in Notepad: "this:  $12.50"'), ("Notepad", "this:  $12.50"))
+
+    def test_live_read_and_guarded_followup(self):
+        doc = Mock(app="Notepad", hwnd=42, text="Blue", title="Test")
+        doc.read.return_value = "Blue"
+        self.brain.workflows.adopt(doc)
+        with patch("ultron_notepad.visible_editor", return_value=doc):
+            self.assertIn("verified", self.send_text("Type Go Blue!"))
+            doc.append.assert_called_once_with("Go Blue!", self.brain._cancel)
+            doc.read.return_value = "PLUM-482"
+            self.assertEqual(self.send_text("Read text in Notepad"), "PLUM-482")
+            self.assertIn("changed", self.send_text("Type more"))
+            doc.append.assert_called_once()
+
+    def test_video_result_requires_matching_title_and_safe_id(self):
+        from ultron_app_context import video_result
+        video = {"videoId": "12345678901", "title": {"runs": [{"text": "Blue Sky"}]}}
+        section = {"itemSectionRenderer": {"contents": [{"videoRenderer": video}]}}
+        def lookup(query):
+            results = {"sectionListRenderer": {"contents": [section]}}
+            data = {"contents": {"twoColumnSearchResultsRenderer": {"primaryContents": results}}}
+            return video_result("var ytInitialData = " + json.dumps(data) + ";", query)
+        self.assertIsNone(lookup("Red Sky"))
+        self.assertEqual(lookup("Blue Sky"), ("12345678901", "Blue Sky"))
+        video["videoId"] = "abc?&evil=1"
+        self.assertIsNone(lookup("Blue Sky"))
+
+    def test_exact_math_and_conversational_followups_do_not_call_a_model(self):
+        with patch.object(self.brain.llm, "chat_stream", side_effect=AssertionError("model called")):
+            self.assertEqual(self.send_text("What is 37 times 14? Reply with digits only."), "518")
+            self.assertEqual(self.send_text("Subtract 29 from your previous answer. Reply with digits only."), "489")
+            self.assertEqual(self.send_text("Multiply that by 2"), "978")
+            self.assertEqual(self.send_text("Divide it by 3"), "326")
+            self.assertEqual(self.send_text("Subtract 26 from the previous answer"), "300")
+            self.assertEqual(self.send_text("Multiply the previous result by 2"), "600")
+            self.assertEqual(self.send_text("Calculate (0.1 + 0.2) * 10"), "3")
+            self.assertEqual(self.send_text("Add 5 to 10"), "15")
+        self.assertFalse(self.actions.search.called)
+
+    def test_now_subtract_it_from_uses_correct_order(self):
+        from jarvis_voice import clean_for_speech
+        with patch.object(self.brain.llm, "chat_stream", side_effect=AssertionError("model called")):
+            self.assertEqual(self.send_text("What is 4 multiplied by 5?"), "20")
+            self.assertEqual(self.send_text("Now subtract it from 5"), "-15")
+            self.assertEqual(clean_for_speech("-15"), "negative 15")
+
+    def test_streamed_equations_are_clean_before_display_history_and_speech(self):
+        from jarvis_voice import clean_for_speech
+        self.brain.speaker = Mock()
+        self.brain.llm = Mock(host="http://localhost:11434")
+        self.brain.llm.resolve_model.return_value = "test-model"
+        def stream(messages, emit, cancel, **kwargs):
+            for char in "Result: $5 - 20 = -15$. It costs $5 and $10.":
+                emit(char)
+        self.brain.llm.chat_stream.side_effect = stream
+        for agent in (False, True):
+            self.cfg.set("brain", "agent_enabled", agent)
+            self.brain.speaker.reset_mock()
+            with patch("ultron_agent.requests.post") as show:
+                show.return_value.json.return_value = {"capabilities": ["tools"]}
+                answer = self.send_text("Show the calculation and the prices.")
+            self.assertEqual(answer, "Result: 5 − 20 = -15. It costs $5 and $10.")
+            self.assertEqual(self.data.load_history()[-1]["content"], answer)
+            spoken = " ".join(clean_for_speech(c.args[0]) for c in self.brain.speaker.say.call_args_list)
+            self.assertEqual(spoken, "Result: 5 minus 20 equals negative 15. It costs $5 and $10.")
+
+    def test_currency_and_mixed_math_survive_token_boundaries(self):
+        from ultron_reasoning import MathStream, display_math
+        for raw, expected in [
+            ("$5, $10, and $15", "$5, $10, and $15"),
+            ("$5 $10", "$5 $10"), ("$5–$10", "$5–$10"),
+            (r"$\$5 + \$10 = \$15$", "$5 + $10 = $15"),
+            ("$5", "$5"), ("$5.50 to $10.99", "$5.50 to $10.99"),
+            ("$20 - $5 = $15", "$20 - $5 = $15"),
+            ("₹500, €20, £10, US$1,000", "₹500, €20, £10, US$1,000"),
+            (r"\$25", "$25"),
+            ("It costs $5. Math: $2+3=5$", "It costs $5. Math: 2 + 3 = 5"),
+            (r"$$\frac{1}{2} \times 6 = 3$$", "1 ÷ 2 × 6 = 3"),
+            (r"\(4 \cdot 5 = 20\)", "4 × 5 = 20"),
+            (r"\[\sqrt{25} = 5\]", "√(25) = 5"),
+            (r"\frac{1}{2}", "1 ÷ 2"),
+        ]:
+            self.assertEqual(display_math(raw), expected)
+            for width in range(1, len(raw) + 1):
+                stream = MathStream()
+                out = "".join(stream.feed(raw[i:i+width]) for i in range(0, len(raw), width))
+                self.assertEqual(out + stream.flush(), expected, (raw, width))
+
+    def test_legacy_math_rendering_does_not_change_user_input_or_database(self):
+        from ultron import _history_text
+        raw = r"$10 \times 40 = 400$"
+        self.data.append_turn(raw, raw)
+        user, assistant = self.data.load_history()
+        self.assertEqual(_history_text(user), raw)
+        self.assertEqual(_history_text(assistant), "10 × 40 = 400")
+        self.assertEqual(self.data.load_history()[-1]["content"], raw)
+
+    def test_advanced_formulas_across_stream_boundaries(self):
+        from ultron_reasoning import MathStream, display_math
+        from jarvis_voice import clean_for_speech
+        for raw, shown, spoken in [
+            (r"$\sin(30^\circ) = \frac{1}{2}$", "sin(30°) = 1 ÷ 2",
+             "sine of 30 degrees equals 1 divided by 2"),
+            (r"$\int_0^1 x^2\,dx=\frac13$", "∫₀¹ x² dx = 1 ÷ 3",
+             "integral from 0 to 1 of x squared with respect to x equals 1 divided by 3"),
+            (r"\[\sum_{i=1}^{10} i=55\]", "∑ᵢ₌₁¹⁰ i = 55",
+             "sum from i equals 1 to 10 of i equals 55"),
+            (r"\(\lim_{x\to 0}\frac{\sin x}{x}=1\)", "lim(x → 0) (sin x) ÷ x = 1",
+             "the limit as x approaches 0 of sine of x divided by x equals 1"),
+            (r"$$\frac{d}{dx}\sin x = \cos x$$", "d/dx sin x = cos x",
+             "the derivative with respect to x of sine of x equals cosine of x"),
+            (r"$\log_2(8)=3$", "log₂(8) = 3", "log base 2 of 8 equals 3"),
+            (r"$\sqrt[3]{27}=3$", "∛(27) = 3", "cube root of 27 equals 3"),
+            (r"\sin(30^\circ) = \frac12", "sin(30°) = 1 ÷ 2",
+             "sine of 30 degrees equals 1 divided by 2"),
+            (r"$\sin^2(\theta)+\cos^2(\theta)=1$", "sin²(θ) + cos²(θ) = 1",
+             "sine squared of theta plus cosine squared of theta equals 1"),
+        ]:
+            with self.subTest(raw=raw):
+                self.assertEqual(display_math(raw), shown)
+                self.assertEqual(clean_for_speech(shown), spoken)
+                self.assertEqual(clean_for_speech(raw), spoken)
+                for width in range(1, len(raw) + 1):
+                    stream = MathStream()
+                    chunks = [stream.feed(raw[i:i+width]) for i in range(0, len(raw), width)]
+                    self.assertEqual("".join(chunks) + stream.flush(), shown, width)
+
+    def test_unicode_math_and_nested_groups(self):
+        from jarvis_voice import clean_for_speech
+        from ultron_reasoning import display_math
+        self.assertEqual(clean_for_speech("√81 = 9"), "square root of 81 equals 9")
+        self.assertEqual(clean_for_speech("limₓ→₀ sin(x)/x = 1"),
+                         "the limit as x approaches 0 of sine of x divided by x equals 1")
+        self.assertEqual(clean_for_speech("d/dx (x³) = 3x²"),
+                         "the derivative with respect to x of x cubed equals 3 x squared")
+        self.assertEqual(display_math(r"\(\frac{\sqrt{16}}{\frac32}\)"), "√(16) ÷ (3 ÷ 2)")
+        self.assertEqual(display_math(r"Pay $5. Then $\cos(\pi)=-1$."), "Pay $5. Then cos(π) = -1.")
+        self.assertEqual(clean_for_speech(r"$\int_0^\infty e^{-x}\,dx=1$"),
+                         "integral from 0 to infinity of e to the power of negative x with respect to x equals 1")
+
+    def test_amount_only_exact_calculations(self):
+        with patch.object(self.brain.llm, "chat_stream", side_effect=AssertionError("model called")):
+            for symbol in "$₹£€":
+                self.assertEqual(self.send_text(
+                    f"I have {symbol}20 and spend {symbol}7.50. How much money is left? Reply with the amount only."),
+                    symbol + "12.50")
+            self.assertEqual(self.send_text("What is $100 minus $20? Only the amount."), "$80")
+
+    def test_strict_model_replies_before_display_speech_and_history(self):
+        self.brain.speaker = Mock()
+        self.brain.llm = Mock(host="http://localhost:11434")
+        self.brain.llm.resolve_model.return_value = "test-model"
+        for agent in (False, True):
+            self.cfg.set("brain", "agent_enabled", agent)
+            for prompt, generated, expected in [
+                ("What is the balance? Reply with the amount only.", "You have **$12.50** left.", "$12.50"),
+                ("How many sides has a pentagon? Reply with digits only.", "The answer is 5.", "5"),
+                ("Is this true? Answer only yes or no.", "Yes, that is true.", "Yes"),
+                ("What is the remaining cash? Return only the amount.", "€80 − €22 = €58.", "€58"),
+            ]:
+                def stream(messages, emit, cancel, **kwargs):
+                    for char in generated:
+                        emit(char)
+                self.brain.speaker.reset_mock()
+                self.brain.llm.chat_stream.side_effect = stream
+                with patch("ultron_agent.requests.post") as show:
+                    show.return_value.json.return_value = {"capabilities": ["tools"]}
+                    self.assertEqual(self.send_text(prompt), expected)
+                self.assertEqual(self.data.load_history()[-1]["content"], expected)
+                self.brain.speaker.say.assert_called_once_with(expected)
+
+    def test_restricted_format_does_not_guess_or_change_regular_answers(self):
+        from ultron_reasoning import format_reply
+        self.assertEqual(format_reply("Give me the amount only.", "$5 or $10"), "$5 or $10")
+        self.assertEqual(format_reply("Explain your answer.", "You have $12.50 left."), "You have $12.50 left.")
+        self.assertEqual(format_reply("Reply with digits only.", "Undefined"), "Undefined")
+        self.assertEqual(format_reply("Answer only yes or no.", "I don't know."), "I don't know.")
+
+    def test_speech_math_and_dates(self):
+        from jarvis_voice import clean_for_speech
+        self.assertEqual(clean_for_speech(r"$5 - 20 = -15$"), "5 minus 20 equals negative 15")
+        self.assertEqual(clean_for_speech(r"\(\frac{1}{2} \times 6 = 3\)"), "1 divided by 2 times 6 equals 3")
+        self.assertEqual(clean_for_speech(r"\[\sqrt{25} = 5\]"), "square root of 25 equals 5")
+        self.assertEqual(clean_for_speech("On 2026-12-26, pay $5.50."), "On 2026-12-26, pay $5.50.")
+
+    def test_arithmetic_is_bounded_and_ignores_commands(self):
+        import ultron_reasoning as math
+        for expr in ("1/0", "2**100000", "1//2", "exit()", "5 % 2", "2+" * 200, "1e40", "[]"):
+            self.assertIsNone(math.evaluate(expr), expr)
+        for request in ("Open 2026-12-26", "2026-12-26", "Write 4+5 in Notepad",
+                        "subtract 3 from that", "search for 60/2"):
+            self.assertIsNone(math.calculate(request, [{"role": "assistant", "content": "two orders"}]))
+        self.assertIsNone(math.calculate("divide it by 3", []))
+
+    def test_word_problem_uses_only_checked_expression(self):
+        question = ("A tray starts with 12 cups. I remove 3, add 5, then split the cups equally "
+                    "between two tables. How many cups per table? Reply with digits only.")
+        def plan(messages, emit, cancel):
+            emit("(12 - 3 + 5)")
+            emit(" / 2")
+        with patch.object(self.brain.llm, "chat_stream", side_effect=plan):
+            self.assertEqual(self.send_text(question), "7")
+        self.assertEqual(self.brain.history[-1]["content"], "7")
+        self.actions.search.assert_not_called()
+
+    def test_reject_untrusted_plans_and_cancelled_requests(self):
+        import ultron_reasoning
+        cancel = threading.Event()
+        llm = Mock()
+        for plan in ("42", "12+500", "12 + 1 <<open: calculator>>", "12/0", "12 + 1 + 1"):
+            llm.chat_stream.side_effect = lambda m, emit, c: emit(plan)
+            self.assertIsNone(ultron_reasoning.solve("12 plus 1", llm, cancel))
+        cancel.set()
+        llm.chat_stream.side_effect = lambda m, emit, c: emit("12+1")
+        self.assertIsNone(ultron_reasoning.solve("12 plus 1", llm, cancel))
+
+    def test_chat_only_recall_never_reaches_disk_or_model(self):
+        with patch.object(self.brain.llm, "chat_stream", side_effect=AssertionError("model called")):
+            self.assertEqual(self.send_text("Remember this fictional project code for this chat: LIME-672. "
+                                            "Reply with just OK."), "OK")
+            self.assertEqual(self.send_text("What was the fictional project code? Reply with just the code."), "LIME-672")
+            self.assertEqual(self.send_text("What is the project code?"), "LIME-672")
+        self.assertEqual(self.data.snapshot()["facts"], [])
+        self.assertEqual(self.data.load_history(), [])
+        self.assertEqual(self.data.recent_tasks(), [])
+        self.assertEqual(self.brain.history, [])
+        self.assertFalse(Brain(self.cfg, self.actions, personal=PersonalData(self.path))._chat_facts)
+        self.brain.reset()
+        self.assertIsNone(self.brain.quick_command("What is the project code?"))
+
+    def test_chat_notes_update_and_stay_separate_from_saved_facts(self):
+        self.send_text("Remember that my favorite color is blue. Reply with just OK.")
+        self.assertEqual([f["text"] for f in self.data.snapshot()["facts"]], ["my favorite color is blue"])
+        self.send_text("For this chat only, remember my favorite color is green.")
+        self.assertEqual(self.send_text("What is my favorite color?"), "green")
+        self.send_text("Remember my favorite color is red for this session only.")
+        self.assertEqual(self.send_text("What's my favorite color?"), "red")
+        self.assertNotIn("green", str(self.data.recent_tasks()))
+        self.assertNotIn("red", str(self.data.load_history()))
+        self.assertEqual(self.send_text("Clear chat notes"), "Chat notes cleared.")
+        self.assertEqual(self.brain.relevant_facts("favorite color"), ["my favorite color is blue"])
+
+    def test_private_facts_and_credentials_leave_no_record(self):
+        import ultron_policy
+        with patch.object(ultron_policy, "current", ultron_policy.Policy(self.cfg)):
+            ultron_policy.current.private_chat = True
+            self.send_text("Remember my dog is Biscuit")
+            self.assertEqual(self.send_text("What is my dog?"), "Biscuit")
+        self.assertIn("don't keep", self.send_text("Remember my password is not-real"))
+        self.assertEqual(self.data.snapshot()["facts"], [])
+        self.assertEqual(self.data.load_history(), [])
+        self.assertEqual(self.data.recent_tasks(), [])
+
+    def test_fact_budget_prefers_current_topic_and_deduplicates(self):
+        self.data.remember("My favorite color is teal")
+        self.data.remember("My FAVORITE color is teal")
+        for n in range(12):
+            self.data.remember("I prefer " + str(n) + " " + "x" * 520)
+        with patch.object(self.brain, "cloud", return_value=True):
+            chosen = self.brain.relevant_facts("What's my favorite color?")
+        self.assertIn("My FAVORITE color is teal", chosen)
+        self.assertNotIn("My favorite color is teal", chosen)
+        self.assertLessEqual(len(json.dumps(chosen)), 2000)
+
+    def test_archive_needs_distinct_whole_terms_and_deduplicates(self):
+        for _ in range(2):
+            self.data.append_turn("Study cartography", "Maps")
+            self.data.append_turn("Study car art", "Design")
+            self.data.new_conversation()
+        self.assertEqual(self.data.recall({"car", "art"}, min_terms=2), [("Study car art", "Design")])
+
+    def test_late_archive_match_keeps_its_context(self):
+        self.data.append_turn("Earlier notes", "Intro. " * 100 + "Falcon telescope was blue.")
+        self.data.new_conversation()
+        result = self.data.recall({"falcon", "telescope"}, min_terms=2)
+        self.assertIn("Falcon telescope was blue.", result[0][1])
+        self.assertLessEqual(len(result[0][1]), 450)
+
+    def test_voice_logs_hide_temporary_notes_and_secrets(self):
+        from ultron import UltronCore
+        core = UltronCore.__new__(UltronCore)
+        core.log = Mock()
+        for text in ("Remember for this chat: cyan", "remember my password is cyan"):
+            core._log_voice(text)
+            self.assertNotIn("cyan", core.log.call_args.args[0])
+
     def test_memory_history_and_deletion_survive_restart(self):
         self.brain.quick_command("remember that my project is Ultron")
         self.data.save_history([{"role": "user", "content": "hello"}])

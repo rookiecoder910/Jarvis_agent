@@ -26,7 +26,7 @@ def parse(text, followup=None):
         start = re.match(rf"{APP}\s+{OPEN}(?=$|[\s,.!?।])", text, re.I)
     if start:
         name = app_name(start["app"])
-        rest = text[start.end():].strip(" ,:;-")
+        rest = text[start.end():].lstrip(" ,:;-")
         if not rest.rstrip(" .!?।"):
             return name, None
         rest = re.sub("^" + JOIN, "", rest, flags=re.I)
@@ -36,7 +36,7 @@ def parse(text, followup=None):
         if not match:
             return None
     else:
-        match = (re.fullmatch(rf"{WRITE}\s+(?:in|into|on)\s+{APP}(?=$|[\s,:])(?P<value>.*)", text, re.I | re.S)
+        match = (re.fullmatch(rf"{WRITE}\s+(?:(?:this(?: text)?|the following|exactly)\s+)?(?:in|into|on)\s+{APP}(?=$|[\s,:])(?P<value>.*)", text, re.I | re.S)
                  or re.fullmatch(rf"{WRITE}\s+(?P<value>.+?)\s+(?:in|into|on)\s+{APP}[?.!]*", text, re.I | re.S)
                  or re.fullmatch(rf"{APP}\s+(?:mein|me|में)\s+{WRITE}(?P<value>.*)", text, re.I | re.S))
         if match:
@@ -48,6 +48,7 @@ def parse(text, followup=None):
             return None
     value = match["value"].lstrip(" ,:").strip()
     value = re.sub(r"^(?:the following|this text|exactly)\s*[:,-]?\s+", "", value, flags=re.I)
+    value = re.sub(r"^this\s*:\s*", "", value, flags=re.I)
     quoted = re.fullmatch(r'["“](.*)["”][?.!।]?', value, re.S)
     if quoted:
         value = quoted[1]
@@ -112,7 +113,10 @@ def write(name, text, actions, cancel):
         content = [{"title": text, "bullets": []}]
     else:
         content = text
-    verified = bool(doc.write(content, cancel))
+    if name == "Notepad" and (actions.cfg.get("automation") or {}).get("style") == "visible":
+        verified = bool(doc.write(content, cancel, visible=True, expect=""))
+    else:
+        verified = bool(doc.write(content, cancel))
     if verified:
         last_document = doc
     return verified

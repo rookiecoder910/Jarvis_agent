@@ -6,6 +6,14 @@ from unittest.mock import Mock, patch
 import ultron_bar as bar
 
 
+class Placement(unittest.TestCase):
+    def test_top_center_at_125_percent_scaling(self):
+        with patch("ctypes.windll", create=True) as dll:
+            dll.user32.GetSystemMetrics.return_value = 1920
+            dll.user32.GetDpiForSystem.return_value = 120
+            self.assertEqual(bar.place(), ((1536 - bar.SIZE[0]) // 2, 8))
+
+
 class Visibility(unittest.TestCase):
     def test_shown_only_while_another_program_is_in_front(self):
         main, mine, other = 10, 20, 30
@@ -61,10 +69,18 @@ class Visibility(unittest.TestCase):
 
 
 class Events(unittest.TestCase):
-    def test_only_conversation_events_reach_the_bar(self):
+    def test_only_state_events_reach_the_bar(self):
         events = [{"t": "frame", "jpg": "x"}, {"t": "state", "state": "thinking"}, {"t": "log", "text": "secret path"},
                   {"t": "msg_tok", "id": "m1", "text": "Hi"}, {"t": "settings", "settings": {}}]
-        self.assertEqual([e["t"] for e in bar.wanted(events)], ["state", "msg_tok"])
+        self.assertEqual([e["t"] for e in bar.wanted(events)], ["state"])
+
+    def test_activity_excludes_private_content(self):
+        task = {"status": "running", "request": "private", "steps": [
+            {"title": "private URL", "capability": "navigate", "status": "running"}]}
+        self.assertEqual(bar.wanted([{"t": "task", "task": task}]),
+                         [{"t": "activity", "label": "Opening page", "status": "running"}])
+        task["activity"] = "Moving pointer"
+        self.assertEqual(bar.wanted([{"t": "task", "task": task}])[0]["label"], "Moving pointer")
 
     def test_nothing_is_pushed_while_hidden(self):
         controller = bar.BarController(SimpleNamespace(get=lambda *a, **k: {}), "U.L.T.R.O.N.")

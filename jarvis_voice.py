@@ -53,6 +53,8 @@ def clean_for_speech(text: str) -> str:
     text = re.sub(r"```.*?```", " (code shown on screen) ", text, flags=re.S)
     text = re.sub(r"`([^`]*)`", r"\1", text)
     text = re.sub(r"https?://\S+", "the link", text)
+    from ultron_reasoning import spoken_math
+    text = spoken_math(text)
     text = re.sub(r"[*_#>|~]+", "", text)
     text = re.sub(r"^\s*[-•]\s+", "", text, flags=re.M)
     text = re.sub(r"\s+", " ", text)
@@ -74,6 +76,10 @@ class Speaker:
                  on_level: Optional[Callable[[float], None]] = None):
         self.cfg = config
         self.on_level = on_level        # 0..1 loudness while speaking (drives the orb)
+        self.on_luna_level = None
+        self._playing_luna = False
+        self._aside = None
+        self._aside_playing = threading.Event()
         self.on_state = on_state or (lambda s: None)
         self.log = log or (lambda m, t="dim": print(m))
         self._text_q: queue.Queue = queue.Queue()
@@ -123,23 +129,29 @@ class Speaker:
         return "Offline SAPI"
 
     # ── public API ───────────────────────────────────────────────
-    def say(self, text: str) -> None:
+    def say(self, text: str, *, luna=False) -> None:
         text = clean_for_speech(text)
         if not text:
             return
         with self._pending_lock:
             self._pending += 1
+            self.cancel_aside()
         self._spoken.append((time.monotonic(), text))
         self._set_speaking(True)
-        self._text_q.put((self._gen, text))
+        self._text_q.put((self._gen, text, luna))
 
     def stop(self) -> None:
+        self.cancel_aside()
+        if self._playing_luna and self.on_luna_level:
+            self.on_luna_level(None)
         self._gen += 1
         self._interrupt.set()
         for q in (self._text_q, self._play_q):
             try:
                 while True:
-                    q.get_nowait()
+                    queued = q.get_nowait()
+                    if q is self._play_q and queued[1][0] == "aside":
+                        self._discard_aside(*queued[1][1:3])
             except queue.Empty:
                 pass
         with self._pending_lock:
@@ -159,16 +171,87 @@ class Speaker:
         self._set_speaking(False)
 
     def is_busy(self) -> bool:
-        return self.speaking.is_set()
+        return self.speaking.is_set() or self._aside_playing.is_set()
+
+    def cancel_aside(self):
+        self._aside = None
+        if self._aside_playing.is_set():
+            self._interrupt.set()
+
+    def aside(self, lines, allowed):
+        """Prepare both voices away from the reply synthesizer. Never queue behind work."""
+        token = object()
+        with self._pending_lock:
+            if self._pending or self.is_busy() or self._aside or not self._pygame_ok:
+                return False
+            self._aside = token
+
+        def prepare():
+            clips = []
+            loop = asyncio.new_event_loop()
+            try:
+                for luna, text in lines:
+                    if self._aside is not token or not allowed():
+                        return
+                    path = self._edge_synth(loop, text, luna=luna, optional=True) if self._use_edge() else None
+                    if not path and self.cfg.get("voice", "fallback_to_sapi", True):
+                        path = self._offline_clip(text, luna)
+                    if not path:
+                        return
+                    clips.append((luna, text, path))
+                if self._aside is token and allowed():
+                    self._play_q.put_nowait((self._gen, ("aside", clips, token, allowed)))
+                    clips = None
+            except Exception as exc:
+                self.log(f"Banter skipped ({type(exc).__name__})", "dim")
+            finally:
+                loop.close()
+                if clips is not None:
+                    self._discard_aside(clips, token)
+
+        threading.Thread(target=prepare, daemon=True, name="Banter").start()
+        return True
+
+    def _discard_aside(self, clips, token):
+        for _, _, path in clips:
+            self._safe_remove(path)
+        with self._pending_lock:
+            if self._aside is token:
+                self._aside = None
+
+    def _play_aside(self, clips, token, allowed):
+        try:
+            with self._pending_lock:
+                if self._aside is not token or self._pending:
+                    return
+                self._interrupt.clear()
+                self._aside_playing.set()
+            for luna, text, path in clips:
+                if self._aside is not token or not allowed():
+                    break
+                self._playing_luna = luna
+                self._spoken.append((time.monotonic(), text))
+                self._play_file(path)
+                if luna and self.on_luna_level:
+                    self.on_luna_level(None)
+                self._playing_luna = False
+        except Exception as exc:
+            self.log(f"Banter playback skipped ({type(exc).__name__})", "dim")
+        finally:
+            self._playing_luna = False
+            if self._aside_playing.is_set():
+                self._last_active = time.monotonic()
+                self._aside_playing.clear()
+            self._discard_aside(clips, token)
 
     # ── what the microphone needs to know to ignore Ultron's own voice ──
     def spoke_since(self, moment: float) -> bool:
         """True if any speech was playing at or after `moment` (time.monotonic())."""
-        return self.speaking.is_set() or self._last_active >= moment
+        return self.is_busy() or self._last_active >= moment
 
     def quiet_for(self) -> float:
         """Seconds since the voice last stopped; 0 while speaking."""
-        if self.speaking.is_set():
+        if self.is_busy():
             return 0.0
         return float("inf") if not self._last_active else time.monotonic() - self._last_active
 
@@ -210,26 +293,67 @@ class Speaker:
     def _synth_loop(self) -> None:
         loop = asyncio.new_event_loop()
         while True:
-            gen, text = self._text_q.get()
+            gen, text, luna = self._text_q.get()
             if gen != self._gen:
                 continue
             item = ("sapi", text)
             if self._use_edge():
-                path = self._edge_synth(loop, text)
+                path = self._edge_synth(loop, text, luna=luna)
                 if path:
                     item = ("file", path)
                 elif not self.cfg.get("voice", "fallback_to_sapi", True):
                     self._done_one()
                     continue
+            if luna and item[0] == "sapi" and self._pygame_ok:
+                path = self._luna_offline(text)
+                if path:
+                    item = ("file", path)
             if gen != self._gen:
                 if item[0] == "file":
                     self._safe_remove(item[1])
                 continue
-            self._play_q.put((gen, item))
+            self._play_q.put((gen, (*item,luna)))
 
-    def _edge_synth(self, loop, text: str) -> Optional[str]:
+    def _luna_offline(self, text):
+        return self._offline_clip(text, True)
+
+    def _offline_clip(self, text, luna):
+        """Render installed female speech locally so the same audio meter works offline."""
+        try:
+            import pythoncom
+            import win32com.client
+        except ImportError:
+            return None
+        path = os.path.join(self._tmpdir, f"{uuid.uuid4().hex}.wav")
+        pythoncom.CoInitialize()
+        try:
+            voice = win32com.client.Dispatch("SAPI.SpVoice")
+            gender = "Female" if luna else "Male"
+            hint = "Zira" if luna else self.cfg.get("voice","sapi_voice_hint","George")
+            choices = [v for v in voice.GetVoices() if v.GetAttribute("Gender")==gender]
+            voice.Voice = max(choices,key=lambda v: hint in v.GetDescription())
+            voice.Rate = 1 if luna else 0
+            stream = win32com.client.Dispatch("SAPI.SpFileStream")
+            stream.Open(path,3,False)
+            try:
+                voice.AudioOutputStream = stream
+                voice.Speak(text,16)  # SVSFIsNotXML
+            finally:
+                stream.Close()
+            return path
+        except Exception as exc:
+            self.log(f"Offline synthesis unavailable ({type(exc).__name__})","orange")
+            self._safe_remove(path)
+            return None
+        finally:
+            pythoncom.CoUninitialize()
+
+    def _edge_synth(self, loop, text: str, *, luna=False, optional=False) -> Optional[str]:
         import edge_tts
         v = self.cfg.get("voice")
+        if luna:
+            v = dict(v, edge_voice=v.get("luna_voice","en-US-AnaNeural"),
+                     rate="+5%", pitch="+5Hz")
         path = os.path.join(self._tmpdir, f"{uuid.uuid4().hex}.mp3")
         try:
             comm = edge_tts.Communicate(text, v.get("edge_voice", "en-GB-RyanNeural"),
@@ -240,6 +364,9 @@ class Speaker:
             if os.path.getsize(path) > 0:
                 return path
         except Exception as e:
+            if optional:
+                self._safe_remove(path)
+                return None
             self._edge_down_until = time.time() + 60   # retry neural voice in a minute
             self.log(f"Neural voice unreachable ({type(e).__name__}) — "
                      "offline voice for the next minute", "orange")
@@ -248,12 +375,17 @@ class Speaker:
 
     def _play_loop(self) -> None:
         while True:
-            gen, (kind, payload) = self._play_q.get()
+            gen, item = self._play_q.get()
+            kind, payload, *profile = item
+            if kind == "aside":
+                self._play_aside(payload, *profile)
+                continue
             if gen != self._gen:
                 if kind == "file":
                     self._safe_remove(payload)
                 continue
             self._interrupt.clear()
+            self._playing_luna = bool(profile and profile[0])
             hook, self.on_audio = self.on_audio, None
             if hook is not None:
                 try:
@@ -268,6 +400,9 @@ class Speaker:
             except Exception as e:
                 self.log(f"Voice playback error: {e}", "red")
             finally:
+                if self._playing_luna and self.on_luna_level:
+                    self.on_luna_level(None)
+                self._playing_luna = False
                 if kind == "file":
                     self._safe_remove(payload)
                 if gen == self._gen:
@@ -313,6 +448,8 @@ class Speaker:
             i = int((time.time() - t0) / 0.03)
             if 0 <= i < len(env):
                 self.on_level(float(env[i]))
+                if self._playing_luna and self.on_luna_level:
+                    self.on_luna_level(float(env[i]))
             time.sleep(0.03)
         self.on_level(0.0)
 
@@ -324,19 +461,23 @@ class Speaker:
             try:
                 import pyttsx3
                 eng = pyttsx3.init()
-                self._pick_sapi_voice(eng)
                 eng.setProperty("rate", int(self.cfg.get("voice", "sapi_rate", 178)))
                 self._sapi = eng
             except Exception as e:
                 self._sapi_failed = True
                 self.log(f"Offline voice unavailable: {e}", "red")
                 return
+        if getattr(self, "_sapi_luna", None) != self._playing_luna:
+            self._pick_sapi_voice(self._sapi)
+            self._sapi_luna = self._playing_luna
         self._sapi.say(text)
         self._sapi.runAndWait()
 
     def _pick_sapi_voice(self, eng) -> None:
         voices = eng.getProperty("voices") or []
         hint = (self.cfg.get("voice", "sapi_voice_hint") or "").lower()
+        if self._playing_luna:
+            hint = "zira"
 
         def score(v) -> int:
             name = (getattr(v, "name", "") or "").lower()

@@ -22,6 +22,7 @@ class Planner(unittest.TestCase):
         self.addCleanup(ultron_policy.uninstall)
         self.cfg = Config(str(Path(folder.name) / "config.json"))
         self.policy = ultron_policy.install(self.cfg)
+        self.cfg.set("freefall", "planner", "auto")
         self.cfg.set("brain", "provider", "gemini")
         self.cfg.set("brain", "gemini_model", "gemini-3.8-flash")
         f._process = None

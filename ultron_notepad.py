@@ -103,3 +103,40 @@ def write_blank(open_app, cancel, text):
     return (send(con.WM_GETTEXTLENGTH) == size
             and send(con.WM_GETTEXT, size + 1, ctypes.addressof(result)) == size
             and result.value == text)
+
+
+def visible_editor(preferred=None):
+    """Find a single visible Notepad editor without opening or switching tabs."""
+    import win32gui as gui
+    from ultron_editors import NotepadDoc
+    editors = []
+
+    def child(hwnd, _):
+        if gui.IsWindowVisible(hwnd) and gui.GetClassName(hwnd) in ("RichEditD2DPT", "Edit"):
+            doc = NotepadDoc(hwnd)
+            if doc.alive():
+                editors.append(doc)
+        return True
+
+    def root(hwnd, _):
+        if gui.GetClassName(hwnd) == "Notepad" and gui.IsWindowVisible(hwnd) and not gui.IsIconic(hwnd):
+            gui.EnumChildWindows(hwnd, child, None)
+        return True
+
+    gui.EnumWindows(root, None)
+    if len(editors) == 1:
+        return editors[0]
+    if editors and (editors[0].hwnd == preferred or
+                    gui.GetAncestor(editors[0].hwnd, 2) == gui.GetForegroundWindow()):
+        return editors[0]
+    return None
+
+def wait_for_launch(cancel):
+    """Let Windows finish restoring tabs before choosing a blank editor."""
+    import win32gui as gui
+    deadline = time.monotonic() + 3
+    while not cancel.is_set() and time.monotonic() < deadline:
+        doc = visible_editor()
+        if doc and gui.GetAncestor(doc.hwnd, 2) == gui.GetForegroundWindow() and not doc.read():
+            return
+        cancel.wait(.1)

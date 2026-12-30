@@ -171,6 +171,15 @@ class TaskRun:
                 task.status = "done"
         self.publish(final=True)
 
+    def activity(self, label):
+        """Send transient feedback without storing extra task steps."""
+        snapshot = self.task.snapshot()
+        snapshot["activity"] = label
+        try:
+            self._emit(snapshot)
+        except Exception:
+            pass
+
     def publish(self, final=False) -> None:
         snapshot = self.task.snapshot()
         try:

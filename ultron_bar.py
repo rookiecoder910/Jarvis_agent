@@ -11,14 +11,41 @@ import threading
 import time
 
 TITLE = "Ultron bar"
-SIZE = (480, 156)
-# What the bar needs from the stream of interface events. Camera frames, logs and
-# settings stay with the main window.
-EVENTS = {"state", "msg", "msg_start", "msg_tok", "msg_end", "task", "history_reset"}
+SIZE = (384, 44)
 
 
 def wanted(events: list) -> list:
-    return [e for e in events if e.get("t") in EVENTS]
+    """Only display status, never the instruction, document text or URL."""
+    result = []
+    for event in events:
+        if event.get("t") == "state":
+            result.append(event)
+        elif event.get("t") == "tool":
+            label = {"web_search": "Searching the web", "news_search": "Checking news",
+                     "read_web": "Reading page", "search_documents": "Searching documents",
+                     "open_app": "Opening app", "open_url": "Opening page",
+                     "find_apps": "Finding apps"}.get(event.get("name"), "Running tool")
+            result.append({"t": "activity", "label": label if event.get("status") == "running" else "Working"})
+        elif event.get("t") == "task":
+            task = event.get("task") or {}
+            status = task.get("status")
+            if status != "running":
+                result.append({"t": "activity", "label": "", "status": status})
+                continue
+            step = next((s for s in reversed(task.get("steps", [])) if s.get("status") == "running"), {})
+            label = {"launch": "Opening app", "type": "Writing", "read": "Reading",
+                     "navigate": "Opening page", "send": "Sending", "write_file": "Saving",
+                     "freefall": "Starting screen control", "web": "Searching"}.get(step.get("capability"))
+            label = task.get("activity") or label or {
+                "Prepared the content": "Preparing content", "Prepared the change": "Preparing edits",
+                "Verified the result": "Verifying result", "Checked the result": "Checking result",
+            }.get(step.get("title")) or {
+                "files": "Checking files", "app_launch": "Working with app", "browser": "Browsing",
+                "web_research": "Searching", "document_create": "Preparing document",
+                "document_edit": "Editing document", "factual": "Preparing answer",
+            }.get(task.get("intent"), "Working")
+            result.append({"t": "activity", "label": label, "status": status})
+    return result
 
 
 def should_show(foreground, main, bar, *, enabled=True, dismissed=False, main_exists=True) -> bool:
@@ -62,6 +89,7 @@ class BarController:
         self.cfg, self.main_title = cfg, main_title
         self.window = self.main = None
         self.dismissed = False
+        self._latest = {}
         self.visible = False
         self._stop = threading.Event()
 
@@ -71,6 +99,13 @@ class BarController:
     # ── pushed from the interface bridge ─────────────────────────
     def push(self, events: list) -> None:
         events = wanted(events)
+        for event in events:
+            self._latest[event["t"]] = event
+            if event.get("state") in ("idle", "offline"):
+                self._latest.pop("activity", None)
+        self._render(events)
+
+    def _render(self, events):
         if not events or self.window is None or not self.visible:
             return
         try:
@@ -120,6 +155,13 @@ class BarController:
         program the user is typing in."""
         import win32con as con
         import win32gui as gui
+        if show:
+            left, top, right, bottom = gui.GetWindowRect(hwnd)
+            w, h = right - left, bottom - top
+            if w > h > 0:
+                region = gui.CreateRoundRectRgn(0, 0, w + 1, h + 1, h, h)
+                gui.SetWindowRgn(hwnd, region, True)
+                region.Detach()
         gui.ShowWindow(hwnd, con.SW_SHOWNOACTIVATE if show else con.SW_HIDE)
         if show:
             gui.SetWindowPos(hwnd, con.HWND_TOPMOST, 0, 0, 0, 0, con.SWP_NOMOVE | con.SWP_NOSIZE | con.SWP_NOACTIVATE)
@@ -134,6 +176,8 @@ class BarController:
             else:
                 self.window.show() if show else self.window.hide()
             self.visible = show
+            if show:
+                self._render(list(self._latest.values()))
         except Exception:
             pass
 
@@ -157,14 +201,16 @@ class BarController:
 
 
 def place() -> tuple[int, int]:
-    """Bottom centre of the primary screen, clear of the taskbar."""
+    """Top centre of the primary screen in logical pixels."""
     try:
         import ctypes
         user = ctypes.windll.user32
-        width, height = user.GetSystemMetrics(0), user.GetSystemMetrics(1)
+        width = user.GetSystemMetrics(0)
+        if hasattr(user, "GetDpiForSystem"):
+            width = round(width * 96 / user.GetDpiForSystem())
     except Exception:
-        width, height = 1920, 1080
-    return max(0, (width - SIZE[0]) // 2), max(0, height - SIZE[1] - 96)
+        width = 1920
+    return max(0, (width - SIZE[0]) // 2), 8
 
 
 def create(webview, url: str, core, cfg, main_window, main_title: str):
@@ -174,7 +220,7 @@ def create(webview, url: str, core, cfg, main_window, main_title: str):
     try:
         window = webview.create_window(TITLE, url, js_api=BarApi(core, controller), width=SIZE[0], height=SIZE[1],
                                        x=x, y=y, frameless=True, on_top=True, easy_drag=True, resizable=False,
-                                       hidden=True, background_color="#05090d", text_select=False)
+                                       hidden=True, min_size=SIZE, background_color="#111113", text_select=False)
     except Exception:
         return None
     controller.window, controller.main = window, main_window

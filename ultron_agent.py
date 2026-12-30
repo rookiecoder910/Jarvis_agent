@@ -6,6 +6,7 @@ import re
 import requests
 
 from ultron_tools import Tools
+from ultron_reasoning import MathStream, display_math, format_reply, reply_kind
 
 
 def desktop_request(text):
@@ -89,6 +90,7 @@ def run_agent(brain, text, on_token):
     runtime = Tools(brain.actions, brain.personal, text, brain.on_tool, cancel, effects=getattr(brain, "_effects", None),
                     workflows=getattr(brain, "workflows", None))
     prompt = (f"You are Ultron, a helpful Windows assistant. Address the user as {brain.cfg.title}. "
+              "Use plain text math, never LaTeX delimiters. Keep currency signs on prices. "
               "Keep answers concise. Use tools for information or requested actions. "
               "Write answers in plain language; do not dump raw JSON/tool payloads unless the user requests JSON. "
               "Use web_search/read_web for current facts and search_documents for indexed files. "
@@ -164,6 +166,16 @@ def run_agent(brain, text, on_token):
             break
         calls, raw, round_visible = [], [], []
         live = [None]
+        math_stream = MathStream()
+        constrained = reply_kind(text) is not None
+
+        def publish(out):
+            if out:
+                visible.append(out)
+                on_token(out)
+                for sentence in splitter.feed(out):
+                    brain._say(sentence)
+
         think, tags = StreamFilter("<think>", "</think>"), StreamFilter("<<", ">>")
         def token(tok):
             raw.append(tok)
@@ -172,12 +184,9 @@ def run_agent(brain, text, on_token):
                 round_visible.append(out)
                 beginning = "".join(round_visible).lstrip()
                 if live[0] is None and beginning:
-                    live[0] = not action_request and beginning[0] not in "{[`"
+                    live[0] = not constrained and not action_request and beginning[0] not in "{[`"
                 if live[0]:
-                    visible.append(out)
-                    on_token(out)
-                    for sentence in splitter.feed(out):
-                        brain._say(sentence)
+                    publish(math_stream.feed(out))
         try:
             llm.chat_stream(messages, token, cancel, tools=runtime.schemas(), tool_calls=calls)
         except ModelTooLarge:
@@ -191,6 +200,8 @@ def run_agent(brain, text, on_token):
             llm.chat_stream(messages, token, cancel, tools=runtime.schemas(), tool_calls=calls)
         if cancel.is_set():
             break
+        if live[0]:
+            publish(math_stream.flush())
         if not calls:
             serialized = structured_call("".join(round_visible), runtime.names)
             if serialized:
@@ -201,6 +212,9 @@ def run_agent(brain, text, on_token):
                 final = "\n".join(receipts) or "No desktop action was confirmed. Please specify the app or website and the action."
             spoken_live = bool(final and live[0])
             if final and not live[0]:
+                final = display_math(final)
+                if constrained and not action_request:
+                    final = format_reply(text, final)
                 visible.append(final)
                 on_token(final)
             if not final:

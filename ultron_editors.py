@@ -107,8 +107,13 @@ def _np_caret(hwnd):
     """Screen position near the end of the text, for the pointer halo. None if unknown."""
     try:
         import win32gui as gui
-        left, top, right, bottom = gui.GetWindowRect(hwnd)
-        return left + min(160, (right - left) // 3), top + min(40, (bottom - top) // 4)
+        import ctypes
+        from ultron_session_input import _Focus
+        info = _Focus()
+        info.size = ctypes.sizeof(info)
+        if ctypes.windll.user32.GetGUIThreadInfo(0, ctypes.byref(info)) and info.caret_window == hwnd:
+            return gui.ClientToScreen(hwnd, (info.caret.left, info.caret.bottom))
+        return None
     except Exception:
         return None
 
@@ -142,7 +147,7 @@ class NotepadDoc:
         if not self.alive():
             raise EditorError("The Notepad tab closed or changed. Nothing more was written.")
 
-    def write(self, text, cancel=None, *, visible=False, expect=None, on_caret=None) -> bool:
+    def write(self, text, cancel=None, *, visible=False, expect=None, on_caret=None, by_line=False) -> bool:
         """Replace the whole document with text. `expect` is the content the document
         must currently hold; if it changed underneath us nothing is written."""
         text = normal(text)
@@ -154,7 +159,7 @@ class NotepadDoc:
             raise EditorError(CHANGED)
         if visible:
             written = self._type(text, cancel, replace_from=0, replace_to=len(current.replace("\n", "\r\n")) if current else 0,
-                                 on_caret=on_caret)
+                                 on_caret=on_caret, by_line=by_line)
             if not written:
                 return False
         else:
@@ -182,7 +187,7 @@ class NotepadDoc:
             self.text = after
         return ok
 
-    def _type(self, text, cancel, *, replace_from, replace_to, on_caret=None) -> bool:
+    def _type(self, text, cancel, *, replace_from, replace_to, on_caret=None, by_line=False) -> bool:
         """Visible mode: word by word into the same handle, stopping the moment the
         window loses focus, closes, the task is cancelled or access is withdrawn."""
         import win32gui as gui
@@ -192,8 +197,8 @@ class NotepadDoc:
         except Exception:
             pass
         time.sleep(.15)
-        _np_put(self.hwnd, "", replace_from, replace_to)   # clear the range once
-        for piece in re.findall(r"\S+\s*|\s+", text):
+        pieces = text.splitlines(keepends=True) if by_line else re.findall(r"\S+\s*|\s+", text)
+        for index, piece in enumerate(pieces):
             if cancel is not None and cancel.is_set():
                 return False
             if not ultron_policy.allows("type") or not self.alive():
@@ -201,13 +206,22 @@ class NotepadDoc:
             foreground, mine = _np_foreground_root(self.hwnd)
             if foreground != mine:
                 return False   # the user switched windows: stop, never chase focus
+            if not gui.IsWindowVisible(self.hwnd):
+                return False
             end = _np_send(self.hwnd, 0x000E)
-            _np_put(self.hwnd, piece, end, end)
+            if index == 0:
+                if end != replace_to:
+                    return False
+                _np_put(self.hwnd, piece, replace_from, replace_to)
+            else:
+                _np_put(self.hwnd, piece, end, end)
+            if by_line:
+                _np_send(self.hwnd, 0x00B7)  # EM_SCROLLCARET
             if on_caret:
                 spot = _np_caret(self.hwnd)
                 if spot:
                     on_caret(*spot)
-            time.sleep(min(.12, .012 * len(piece)))
+            time.sleep(.016 if by_line else min(.09, .009 * len(piece)))
         return True
 
     def save_copy(self, name, overwrite=False) -> str:
@@ -402,7 +416,7 @@ class OfficeDoc:
             return normal(content).rstrip("\n")
         return table_text(content) if self.app == "Excel" else slides_text(content)
 
-    def write(self, content, cancel=None, *, expect=None, **_) -> bool:
+    def write(self, content, cancel=None, *, expect=None, visible=False, progress=None, **_) -> bool:
         """content: text (Word), rows (Excel) or slides (PowerPoint). Replaces the draft's content.
         `expect` is the text the file must currently hold (from read()); if someone changed it
         in the meantime nothing is written."""
@@ -411,7 +425,15 @@ class OfficeDoc:
 
         def stopped():
             if cancel is not None and cancel.is_set():
-                raise EditorError("Stopped. Nothing was written.")
+                raise EditorError("Stopped. Check the draft for partial changes.")
+            ultron_policy.require("type")
+
+        def advance(label, pause):
+            if visible:
+                if progress:
+                    progress(label)
+                time.sleep(pause)
+            stopped()
 
         def work():
             stopped()
@@ -423,7 +445,21 @@ class OfficeDoc:
             stopped()
             if self.app == "Word":
                 text = normal(content)
-                self._object.Content.Text = text.replace("\n", "\r")
+                if visible and not rewrite and text:
+                    chunks = re.findall(r".{1,36}(?:\s+|$)|.{1,36}", text, re.S)
+                    for index, chunk in enumerate(chunks, 1):
+                        stopped()
+                        # Insert before Word's final paragraph mark.
+                        end = self._object.Content.End - 1
+                        caret = self._object.Range(end, end)
+                        caret.InsertAfter(chunk.replace("\n", "\r"))
+                        try:
+                            self._object.ActiveWindow.ScrollIntoView(caret)
+                        except Exception:
+                            pass
+                        advance(f"Writing in Word · {index}/{len(chunks)}", .045)
+                else:
+                    self._object.Content.Text = text.replace("\n", "\r")
                 got = normal(str(self._object.Content.Text)).rstrip("\n")
                 return got == text.rstrip("\n")
             if self.app == "Excel":
@@ -431,6 +467,7 @@ class OfficeDoc:
                 if rewrite:
                     sheet.UsedRange.ClearContents()      # a shorter table must not leave old rows behind
                 for r, row in enumerate(content, 1):
+                    stopped()
                     for c, value in enumerate(row, 1):
                         cell = sheet.Cells(r, c)
                         number = re.fullmatch(r"-?\d+(?:\.\d+)?", value or "")
@@ -440,6 +477,12 @@ class OfficeDoc:
                         else:
                             cell.NumberFormat = "@"   # plain text: a leading = can never become a formula
                             cell.Value2 = value
+                    if visible and not rewrite:
+                        try:
+                            sheet.Cells(r, 1).Select()
+                        except Exception:
+                            pass
+                    advance(f"Excel row {r}/{len(content)}", .095)
                 if rewrite:
                     return self._current() == target
                 first, last = sheet.Cells(1, 1).Value2, sheet.Cells(len(content), 1).Value2
@@ -449,9 +492,16 @@ class OfficeDoc:
                 for index in range(int(self._object.Slides.Count), 0, -1):
                     self._object.Slides(index).Delete()   # replace, never pile new slides on old ones
             for index, slide in enumerate(content, 1):
+                stopped()
                 page = self._object.Slides.Add(index, 2)   # ppLayoutText: title + body
                 page.Shapes(1).TextFrame.TextRange.Text = slide["title"]
                 page.Shapes(2).TextFrame.TextRange.Text = "\r".join(slide["bullets"])
+                if visible:
+                    try:
+                        page.Select()
+                    except Exception:
+                        pass
+                advance(f"Slide {index}/{len(content)}", .32)
             if rewrite:
                 return self._current() == target
             return (self._object.Slides.Count == len(content)

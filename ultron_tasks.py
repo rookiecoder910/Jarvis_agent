@@ -95,6 +95,8 @@ class PersonalData:
                     role TEXT NOT NULL, content TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             """)
+            if not any(row[1]=="presenter" for row in db.execute("PRAGMA table_info(reminders)")):
+                db.execute("ALTER TABLE reminders ADD COLUMN presenter TEXT NOT NULL DEFAULT 'ultron'")
 
     @contextmanager
     def connect(self):
@@ -134,13 +136,13 @@ class PersonalData:
             if not db.execute("UPDATE facts SET text=? WHERE id=?", (text, int(ident))).rowcount:
                 raise ValueError("That memory no longer exists.")
 
-    def remind(self, duration, text):
+    def remind(self, duration, text, *, presenter="ultron"):
         seconds = duration_seconds(duration)
         text = str(text).strip()
         if not text or len(text) > 500:
             raise ValueError("Give the reminder a label of 1–500 characters.")
         with self.connect() as db:
-            cur = db.execute("INSERT INTO reminders(text,due) VALUES (?,?)", (text, time.time() + seconds))
+            cur = db.execute("INSERT INTO reminders(text,due,presenter) VALUES (?,?,?)", (text, time.time() + seconds,presenter))
             return cur.lastrowid
 
     def cancel_reminder(self, ident):
@@ -266,22 +268,39 @@ class PersonalData:
     def recall(self, terms, limit=2, min_terms=1):
         """Exchanges from archived conversations that share the most words with `terms`.
         min_terms is how many different terms an exchange must contain to count."""
-        terms = sorted({t for t in terms if len(t) >= 3})[:8]
+        terms = set(sorted({t.casefold() for t in terms if len(t) >= 3})[:8])
         if not terms:
             return []
         with self.connect() as db:
             rows = list(db.execute("SELECT id,conversation,role,content FROM archive ORDER BY id DESC LIMIT 4000"))
+        # Match whole terms: "art" and "car" must not retrieve "cartography".
+        pattern = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, sorted(terms, key=len, reverse=True))) + r")(?!\w)")
+
+        def passage(content):
+            # Keep late matches visible instead of always sending the first 450 characters.
+            match = pattern.search(content.casefold())
+            if not match:
+                return content[:450], set()
+            start = max(0, min(match.start() - 120, len(content) - 450))
+            snippet = content[start:start + 450]
+            return snippet, set(pattern.findall(snippet.casefold()))
+
         rows.reverse()
         scored = []
         for user, answer in zip(rows, rows[1:]):
             if user["role"] != "user" or answer["role"] != "assistant" or user["conversation"] != answer["conversation"]:
                 continue
-            low = user["content"].casefold()
-            reply = answer["content"].casefold()
-            score = sum(2 for t in terms if t in low) + sum(1 for t in terms if t in reply)
-            if score >= 2 and sum(1 for t in terms if t in low or t in reply) >= min_terms:
-                scored.append((score, user["id"], user["content"][:450], answer["content"][:450]))
-        return [(q, a) for _, _, q, a in sorted(sorted(scored, reverse=True)[:limit], key=lambda row: row[1])]
+            question, asked = passage(user["content"])
+            reply, answered = passage(answer["content"])
+            score = 2 * len(asked) + len(answered)
+            if score >= 2 and len(asked | answered) >= min_terms:
+                scored.append((score, user["id"], question, reply))
+        selected = {}
+        for row in sorted(scored, reverse=True):
+            if len(selected) >= limit:
+                break
+            selected.setdefault(row[2:], row)
+        return [(q, a) for _, _, q, a in sorted(selected.values(), key=lambda row: row[1])]
 
     def save_routine(self, name, steps, apps):
         name = str(name).strip().lower()

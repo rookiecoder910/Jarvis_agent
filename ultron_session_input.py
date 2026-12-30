@@ -35,7 +35,8 @@ class _Input(ctypes.Structure):
 
 class _Focus(ctypes.Structure):
     _fields_ = [("size", wt.DWORD), ("flags", wt.DWORD), ("active", wt.HWND),
-                ("focus", wt.HWND), ("others", wt.HWND * 4), ("caret", wt.RECT)]
+                ("focus", wt.HWND), ("capture", wt.HWND), ("menu", wt.HWND),
+                ("move_size", wt.HWND), ("caret_window", wt.HWND), ("caret", wt.RECT)]
 
 
 def _send(ch):
@@ -78,7 +79,13 @@ def _type(doc, text, check):
     point = ((x + right) // 2, (y + bottom) // 2)
     if gui.WindowFromPoint(point) != hwnd:
         raise Cancelled("The Notepad editor is covered.")
-    mouse.move_to(*point)
+    start = gui.GetCursorPos()
+    for i in range(1, 17):
+        guard()
+        t = i / 16
+        t = t * t * (3 - 2 * t)
+        mouse.move_to(*(round(a + (b - a) * t) for a, b in zip(start, point)))
+        time.sleep(.016)
     for i, ch in enumerate(text):
         time.sleep(.12)
         guard()

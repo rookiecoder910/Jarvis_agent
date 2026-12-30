@@ -53,12 +53,12 @@ LOCAL_PLANNER = {"provider": "ollama:qwen3.5:4b", "env": {"FREEFALL_OLLAMA_BASE_
 def choose_planner(cfg) -> dict:
     """Which model looks at the screen and plans the clicks for a Freefall session.
 
-    freefall.planner in the settings: "local" always uses the local model; "auto" (default)
+    freefall.planner in the settings: "local" always uses the local model; "auto"
     uses the cloud brain only in Online mode; "brain" uses it whenever the network is allowed.
     A cloud planner receives pictures of the screen, so it is never chosen in Offline or
     Privacy mode, and the reply always says where the screen is going."""
     import ultron_policy
-    setting = str((cfg.get("freefall") or {}).get("planner", "auto")).lower()
+    setting = str((cfg.get("freefall") or {}).get("planner", "local")).lower()
     provider = cfg.get("brain", "provider", "ollama")
     policy = ultron_policy.current
     if setting == "local" or provider not in ("gemini", "openai") or policy is None or not policy.network("cloud"):
@@ -98,7 +98,7 @@ def launch(task: str, live: bool = False, *, local_desktop=False, planner=None, 
         return "The computer control engine was not found. Check ULTRON_FREEFALL_EXE."
     with _lock:
         if _process is not None and _process.poll() is None:
-            return "Computer control is already running. Use its console; Esc twice stops live control."
+            return "Computer control is already running. Press Stop; Esc twice stops live control."
         args = [str(exe), "run", f"--text={task}"]
         env = os.environ.copy()
         env.pop(_HALO_ENV, None)
@@ -112,13 +112,18 @@ def launch(task: str, live: bool = False, *, local_desktop=False, planner=None, 
             args.extend(["--provider", planner["provider"]])
             env.update(planner["env"])
         page = None
+        if session is not None:
+            if session.cancel.is_set():
+                return "Computer control cancelled."
+            args.append("--ultron-session")
+            env["ULTRON_CONTROL_V1"] = session.token
+            env["ULTRON_DIALOGS_V1"] = "1"
+            if not planner["cloud"]:
+                args.extend(["--decider", "local"])
+            if not live:
+                args.append("--dry-run")
         if live:
             args.append("--live")
-            if session is not None:
-                if session.cancel.is_set():
-                    return "Computer control cancelled."
-                args.append("--ultron-session")
-                env["ULTRON_CONTROL_V1"] = session.token
             env[_TYPING_ENV] = ("blank-notepad" if re.search(r"\b(?:blank|empty) notepad\b", task, re.I)
                                 else "native")
             try:
@@ -127,12 +132,16 @@ def launch(task: str, live: bool = False, *, local_desktop=False, planner=None, 
                 pass  # Optional feedback must not change Freefall's execution.
 
         try:
-            _process = subprocess.Popen(args, shell=False, env=env, creationflags=subprocess.CREATE_NEW_CONSOLE)
+            if session is None:
+                _process = subprocess.Popen(args, shell=False, env=env, creationflags=subprocess.CREATE_NEW_CONSOLE)
+            else:
+                _process = subprocess.Popen(args, shell=False, env=env, creationflags=subprocess.CREATE_NO_WINDOW,
+                                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
         except OSError as exc:
             if page is not None:
                 page.close()
             return f"Computer control could not start: {exc}"
-        if live and session is not None:
+        if session is not None:
             session.proc = _process
         if page is not None:
             try:
@@ -140,6 +149,8 @@ def launch(task: str, live: bool = False, *, local_desktop=False, planner=None, 
                                  name="FreefallHalo").start()
             except RuntimeError:
                 page.close()
+    if session is not None:
+        return "Review the Ultron control dialog. Press Stop or Esc twice to interrupt."
     if live and planner and planner.get("cloud"):
         return (f"Ultron Computer Control uses {planner['label']}. Pictures of your screen will be sent to "
                 f"{planner['cloud']} while it runs. Type live in its console to allow it to see the screen, move the mouse and type. "

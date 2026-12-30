@@ -99,6 +99,24 @@ class Base(unittest.TestCase):
 
 
 class DocumentWorkflows(Base):
+    def test_visible_tables_without_model(self):
+        for prompt in ("write table from 1 to 100", "Notepad mein 1 se 100 tak ke table likho",
+                       "open Notepad and write multiplication tables from 1 to 100"):
+            self.assertIn("verified", self.send(prompt))
+            lines = self.docs[-1].text.splitlines()
+            self.assertEqual(len([line for line in lines if " = " in line]), 1000)
+            self.assertEqual(lines[-1], "100 x 10 = 1000")
+            self.assertLess(len(self.docs[-1].text), 20000)
+        self.llm.chat_stream.assert_not_called()
+        self.assertIsNone(wf.table_range('write "table from 1 to 100"'))
+        self.assertIsNone(wf.table_range('write tables from 1 to 100 in Excel'))
+
+    def test_direct_mode_prepares_before_opening(self):
+        self.cfg.set("automation", "style", "direct")
+        self.llm.chat_stream.return_value = ""
+        self.send("Open Notepad and write a paragraph about tea")
+        self.assertEqual(self.docs, [])
+
     def test_generated_paragraph_is_written_not_explained(self):
         reply = self.send("Open Notepad and write a short paragraph about artificial intelligence.")
         self.assertIn("verified", reply)
@@ -204,20 +222,20 @@ class DocumentWorkflows(Base):
         self.assertEqual(len(self.docs[-1].content), 5)
         self.assertEqual(wf.parse_request("Create a five-slide presentation about renewable energy")["slides"], 5)
 
-    def test_bad_model_output_creates_nothing(self):
+    def test_bad_model_output_leaves_visible_tab_blank(self):
         self.llm.chat_stream.return_value = "I'm sorry, I can't help with that."
         reply = self.send("Open Notepad and write a paragraph about tea")
         self.assertIn("did not produce usable text", reply)
-        self.assertEqual(self.docs, [])
+        self.assertEqual([doc.writes for doc in self.docs], [0])
 
-    def test_cancel_before_writing_leaves_no_document(self):
+    def test_cancel_before_writing_leaves_visible_tab_blank(self):
         def cancel_now(messages, on_token, cancel, **_):
             cancel.set()
             return "text"
         self.llm.chat_stream.side_effect = cancel_now
         reply = self.brain.handle("Open Notepad and write a paragraph about tea", on_start=Mock(), on_token=Mock(), on_done=Mock())
         self.assertIn("Stopped", reply)
-        self.assertEqual(self.docs, [])
+        self.assertEqual([doc.writes for doc in self.docs], [0])
         self.assertEqual(self.last()["status"], "cancelled")
 
     def test_research_summary_into_notepad(self):
@@ -545,7 +563,9 @@ class Editors(unittest.TestCase):
         excel = Mock()
         excel.Workbooks.Add.return_value = book
         doc = OfficeDoc("Excel", create=lambda prog: excel, inline=True)
-        self.assertTrue(doc.write([["Item", "Cost"], ["=1+1", "20"]]))
+        progress = []
+        self.assertTrue(doc.write([["Item", "Cost"], ["=1+1", "20"]], visible=True, progress=progress.append))
+        self.assertEqual(progress, ["Excel row 1/2", "Excel row 2/2"])
         self.assertEqual(cells[(2, 1)].NumberFormat, "@")           # text that looks like a formula stays text
         self.assertEqual(cells[(2, 2)].Value2, 20.0)
 
@@ -555,7 +575,13 @@ class Editors(unittest.TestCase):
         word = Mock()
         word.Documents.Add.return_value = word_doc
         doc = OfficeDoc("Word", create=lambda prog: word, inline=True)
-        self.assertTrue(doc.write("Para one\nPara two"))
+        word_doc.Content.End = 1
+        def insert(chunk):
+            word_doc.Content.Text += chunk
+            word_doc.Content.End += len(chunk)
+        word_doc.Range.return_value.InsertAfter.side_effect = insert
+        self.assertTrue(doc.write("Para one\nPara two", visible=True))
+        word_doc.Range.return_value.InsertAfter.assert_called_once()
         self.assertTrue(doc.append("\n\nPara three"))
         self.assertEqual(doc.read(), "Para one\nPara two\n\nPara three")
         word.Documents.Add.assert_called_once()                       # the same file, never a second one

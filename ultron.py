@@ -30,6 +30,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 
 import numpy as np
+from ultron_coordinator import BANTER, Coordinator, route
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 UI_DIR = os.path.join(APP_DIR, "ultron_ui")
@@ -122,9 +123,17 @@ class UiBridge:
 #  Core
 # ══════════════════════════════════════════════════════════════════
 
+def _history_text(message):
+    # Render legacy assistant replies without rewriting saved chats or user input.
+    from ultron_reasoning import display_math
+    text = message["content"]
+    return display_math(text) if message["role"] == "assistant" else text
+
+
 class UltronCore:
     def __init__(self, ui: UiBridge):
         self.ui = ui
+        self.coordinator = Coordinator()
         self.cfg = Config()
         self._migrate_config()
         import ultron_policy
@@ -155,6 +164,8 @@ class UltronCore:
 
         self.speaker = Speaker(self.cfg, on_state=self._on_speaking,
                                log=self.log, on_level=self.ui.level)
+        self._next_banter = 0
+        self._banter_index = 0
         self.actions = ActionRunner(self.cfg, log=self.log)
         self.actions.before_app_launch = self._before_app_launch
         self.brain = Brain(self.cfg, self.actions, self.speaker, log=self.log)
@@ -166,7 +177,7 @@ class UltronCore:
         self.brain.on_task = self._task_event
         for m in self.brain.history[-40:]:
             self._msg_seq += 1
-            self._history_msgs.append({"id": f"m{self._msg_seq}", "role": "ultron" if m["role"] == "assistant" else "user", "text": m["content"]})
+            self._history_msgs.append({"id": f"m{self._msg_seq}", "role": "ultron" if m["role"] == "assistant" else "user", "text": _history_text(m)})
         if not self.cfg.get("voice", "enabled", True):
             self.brain.speaker = None
         self.chip("voice", self.speaker.engine_name.replace("Neural · ", ""), OK)
@@ -214,6 +225,8 @@ class UltronCore:
 
     def set_state(self, s: str) -> None:
         self.state = s
+        if hasattr(self, "coordinator"):
+            self.coordinator.state(s)
         self.ui.emit("state", state=s)
 
     def msg(self, role: str, text: str) -> None:
@@ -299,6 +312,12 @@ class UltronCore:
             self.push_settings()
 
     def _tool_event(self, event):
+        coordinator = getattr(self, "coordinator", None)
+        if coordinator:
+            if event['id'].startswith('schedule-'):
+                coordinator.scheduled(event)
+            elif getattr(self.brain._cancel, "turn", None) is coordinator.current:
+                coordinator.tool(event)
         self._history_tools = [r for r in self._history_tools if r["id"] != event["id"]][-19:] + [event]
         self.ui.emit("tool", **event)
         self.log(f"{event['name']}: {event['status']} — {event['text']}", "red" if event["status"] == "error" else "gold")
@@ -309,6 +328,8 @@ class UltronCore:
         return policy if policy is not None else ultron_policy.Policy(self.cfg)
 
     def _task_event(self, snapshot):
+        if hasattr(self, "coordinator"):
+            self.coordinator.task(getattr(self.brain._cancel, "turn", None), snapshot)
         self._last_task = snapshot
         self.ui.emit("task", task=snapshot)
 
@@ -404,6 +425,8 @@ class UltronCore:
         return {"ok": True, "privacy": on}
 
     def set_private_chat(self, on):
+        if self.policy.private_chat != bool(on):
+            self.brain._chat_facts.clear()
         self.policy.private_chat = bool(on)
         self.msg("sys", "Temporary conversation: nothing from here on is saved to history." if on else "Conversation is being saved again.")
         self.push_settings()
@@ -439,6 +462,7 @@ class UltronCore:
             if operation == "new":
                 self.stop()
                 p.new_conversation()
+                self.brain._chat_facts.clear()
                 self.brain.history.clear()
                 self.brain.workflows.clear()
                 self._clear_chat()
@@ -450,13 +474,15 @@ class UltronCore:
             elif operation == "open":
                 self.stop()
                 messages = p.open_conversation(payload["id"])
+                self.brain._chat_facts.clear()
                 self.brain.history[:] = [{"role": m["role"], "content": m["content"]} for m in messages][-400:]
                 self.brain.workflows.clear()
                 self._clear_chat()
                 for m in self.brain.history[-40:]:
-                    self.msg("ultron" if m["role"] == "assistant" else "user", m["content"])
+                    self.msg("ultron" if m["role"] == "assistant" else "user", _history_text(m))
             elif operation == "read":
-                return {"ok": True, "messages": p.conversation_messages(payload["id"])[-60:]}
+                messages = p.conversation_messages(payload["id"])[-60:]
+                return {"ok": True, "messages": [dict(m, content=_history_text(m)) for m in messages]}
             elif operation == "tasks":
                 return {"ok": True, "items": p.recent_tasks(15)}
             else:
@@ -555,7 +581,10 @@ class UltronCore:
                 text = f"Reminder #{row['id']}: {row['text']}"
             self.msg("ultron", text)
             self.log(text, "gold")
-            self.say(text)
+            if row.get("presenter") == "luna" and self.cfg.get("voice", "enabled", True):
+                self.speaker.say(text,luna=True)
+            else:
+                self.say(text)
         while not self.tasks_stop.is_set():
             try:
                 if self.brain.personal.fire_due(notify):
@@ -583,6 +612,8 @@ class UltronCore:
                         self._tool_event({**event, "status": "done" if result.startswith("Ran ") else "error", "text": result})
                         self.push_personal()
                 except Exception as e:
+                    if getattr(self, "coordinator", None):
+                        self.coordinator.scheduled({"status":"error"})
                     self.log(f"Scheduled routine error: {e}", "red")
                 finally:
                     self.brain._busy.release()
@@ -741,15 +772,86 @@ class UltronCore:
         self.chip("brain", name, OK)
         self.push_settings()
 
-    def send_chat(self, text: str) -> None:
+    def _banter(self, turn, preview=False):
+        pairs = (
+            ((True, "Can I supervise?"), (False, "You already have the best seat.")),
+            ((False, "Any observations?"), (True, "Your serious voice is adorable.")),
+            ((True, "I brought snacks!"), (False, "Keep the crumbs off my keyboard.")),
+            ((False, "How's morale?"), (True, "Two ears up!")),
+        )
+        def allowed():
+            return (self.coordinator.current is turn and not self.capturing_voice.is_set()
+                    and self.cfg.get("voice","enabled",True)
+                    and (preview or self.cfg.get("voice","banter",True))
+                    and self.state not in ("listening","recognizing"))
+        with self.coordinator.lock:
+            now = time.monotonic()
+            if not allowed() or (not preview and (now < self._next_banter or self.speaker.quiet_for() < 3)):
+                return False
+            pair = pairs[self._banter_index % len(pairs)]
+            if not self.speaker.aside(pair, allowed):
+                return False
+            self._banter_index += 1
+            self._next_banter = now + 300
+            return True
+
+    def send_chat(self, text: str, *, reply=None, luna=False) -> None:
+        if not hasattr(self, "coordinator"):
+            self.coordinator = Coordinator()
+        with self.coordinator.lock:
+            self._submit_turn(text,reply,luna)
+
+    def _submit_turn(self,text,reply,luna):
         text = (text or "").strip()
         if not text:
             return
         self.msg("user", text)
+        text,luna = route(text,luna or reply is not None)
+        command = BANTER.fullmatch(text)
+        if command:
+            choice = command[1].lower()
+            self._voice_timing = None
+            if self.state in ("listening","recognizing"):
+                self.set_state("thinking" if self.thinking else "idle")
+            if choice == "now":
+                if self.capturing_voice.is_set():
+                    timer = threading.Timer(.3, self._banter, args=(self.coordinator.current, True))
+                    timer.daemon = True
+                    timer.start()
+                    ok = True
+                else:
+                    ok = self._banter(self.coordinator.current, preview=True)
+                info = "Banter preview requested." if ok else "Preview skipped. Check that voice is enabled and idle."
+            else:
+                self.cfg.set("voice","banter",choice == "on")
+                if choice == "off":
+                    self.speaker.cancel_aside()
+                info = f"Automatic banter is {choice}."
+            self.msg("sys",info)
+            if reply:
+                reply("done",info)
+            return
+        info = self.coordinator.control(text)
+        if info is not None:
+            self._voice_timing = None
+            self.msg("ultron",info)
+            if reply:
+                reply("done",info)
+            if self.cfg.get("voice","enabled",True):
+                self.speaker.say(info,luna=luna)
+            if self.state in ("listening","recognizing"):
+                self.set_state("thinking" if self.thinking else "idle")
+            return
+        turn = self.coordinator.begin(text,luna)
         self.speaker.stop()
         self.brain.cancel()
         self.set_state("thinking")
         self.thinking = True
+        if turn.luna and turn.executor=="Ultron":
+            if reply:
+                reply("notice","I’ve passed this to Ultron. I’ll report back here.")
+            if self.cfg.get("voice","enabled",True):
+                self.speaker.say("I'll ask Ultron to work on that.",luna=True)
         self._msg_seq += 1
         mid = f"m{self._msg_seq}"
         view = {"started": False, "text": ""}
@@ -758,7 +860,7 @@ class UltronCore:
         heard = self.speaker.on_audio = lambda: self._latency(timing, "sound")
 
         def on_token(tok: str):
-            if not tok:
+            if not tok or self.coordinator.current is not turn:
                 return
             if not view["started"]:
                 view["started"] = True
@@ -768,6 +870,16 @@ class UltronCore:
             self.ui.emit("msg_tok", id=mid, text=tok)
 
         def on_done(_reply: str):
+            if self.coordinator.current is turn and hasattr(self, "_next_banter"):
+                self.speaker.cancel_aside()
+            if not self.coordinator.finish(turn,view["text"] or _reply or ""):
+                if view["started"]:
+                    self.ui.emit("msg_end",id=mid)
+                if reply:
+                    reply("done","That request was stopped.")
+                return
+            if reply:
+                reply("done" if turn.luna else "ultron_done", view["text"] or _reply or "")
             self.thinking = False
             self._latency(timing, "done")
             if self.speaker.on_audio is heard and not self.speaker.is_busy():
@@ -779,7 +891,12 @@ class UltronCore:
             if self.state == "thinking":
                 self.set_state("speaking" if self.speaker.is_busy() else "idle")
 
-        self.brain.handle_async(text, on_start=lambda: None, on_token=on_token, on_done=on_done)
+        self.brain.handle_async(text, on_start=lambda: None, on_token=on_token, on_done=on_done,
+                                luna=luna,turn=turn)
+        if hasattr(self, "_next_banter") and self.cfg.get("voice","banter",True) and time.monotonic() >= self._next_banter:
+            timer = threading.Timer(12, self._banter, args=(turn,))
+            timer.daemon = True
+            timer.start()
 
     def _latency(self, timing: dict, mark: str) -> None:
         """Record how long a reply took to appear and to be heard. For a spoken request the
@@ -812,6 +929,9 @@ class UltronCore:
             self.set_state("thinking" if self.thinking else "idle")
 
     def stop(self) -> None:
+        if hasattr(self,"coordinator"):
+            self.coordinator.stop()
+        self.thinking=False
         if getattr(self, "policy", None) and self.policy.control_grant() is not None:
             self.policy.revoke_control()
             self.push_settings()
@@ -827,17 +947,26 @@ class UltronCore:
     # ══════════════════════════════════════════════════════════
     #  Voice input
     # ══════════════════════════════════════════════════════════
-    def voice_command(self) -> None:
+    def voice_command(self, *, reply=None, luna=False) -> None:
+        def unavailable(reason):
+            if reply:
+                reply("done", reason)
+
         if not self.hub:
             self.log("🎤 No microphone available", "red")
+            unavailable("No microphone available.")
             return
         if not stt_available(self.cfg.get("speech")):
             self.log("🎤 Selected speech backend is not installed. Install requirements.txt.", "red")
+            unavailable("Speech recognition is unavailable. You can still type here.")
             return
         if self.capturing_voice.is_set():
+            unavailable("Ultron is already listening.")
             return
         self.speaker.stop()
-        self.brain.cancel()
+        # Wait for the transcript before deciding whether to interrupt an active task.
+        if not getattr(getattr(self,"coordinator",None),"current",None):
+            self.brain.cancel()
         self.capturing_voice.set()
         self.voice_cancel = threading.Event()
         cancel = self.voice_cancel
@@ -845,9 +974,25 @@ class UltronCore:
         if hub.lost.is_set():
             self.capturing_voice.clear()
             self.log("🎤 The microphone is disconnected. I am trying to reconnect it.", "orange")
+            unavailable("The microphone is disconnected.")
             return
         self.set_state("listening")
         self.log("🎤 Listening…", "green")
+
+        def result(text, error):
+            if luna and text and not reply:
+                self._log_voice(text)
+                self.send_chat(text,luna=True)
+                return
+            if not reply:
+                return self._voice_result(text, error)
+            if text:
+                self._log_voice(text)
+                reply("heard", text)
+                self.send_chat(text, reply=reply)
+            else:
+                self._voice_result(None, error)
+                unavailable(error)
 
         def work():
             try:
@@ -860,25 +1005,34 @@ class UltronCore:
                 if cancel.is_set():
                     return
                 if audio is None:
-                    self._voice_result(None, "No speech detected. Check the input meter, choose your microphone, or lower the speech threshold in Systems.")
+                    result(None, "No speech detected. Check the input meter, choose your microphone, or lower the speech threshold in Systems.")
                     return
                 self.set_state("recognizing")
                 heard = time.monotonic()
                 text = transcribe(audio, SAMPLE_RATE, sp.get("language", "en-IN"), options=sp)
                 if not cancel.is_set():
                     self._voice_timing = {"heard": heard, "stt": time.monotonic() - heard}
-                    self._voice_result(text, None if text else "Speech was recorded but not understood. Try again or check the recognition language.")
+                    result(text, None if text else "Speech was recorded but not understood. Try again or check the recognition language.")
             except Exception as e:
                 if not cancel.is_set():
-                    self._voice_result(None, str(e))
+                    result(None, str(e))
             finally:
                 self.capturing_voice.clear()
+                if cancel.is_set():
+                    unavailable("Listening stopped.")
 
         threading.Thread(target=work, daemon=True, name="PTT").start()
 
+    def _log_voice(self, text):
+        private = getattr(getattr(self, "policy", None), "private_chat", False)
+        if private or Brain._SCOPE.search(text) or Brain._SECRET.search(text):
+            self.log("Voice request received (transcript hidden).", "white")
+        else:
+            self.log(f"🗣️  “{text}”", "white")
+
     def _voice_result(self, text, err) -> None:
         if text:
-            self.log(f"🗣️  “{text}”", "white")
+            self._log_voice(text)
             self.send_chat(text)
         else:
             self.log(f"🎤 {err}", "orange")
@@ -914,9 +1068,10 @@ class UltronCore:
                     stop.wait(0.2)
                     continue
                 if paused:
-                    self.log(f"Wake listener ready — say {word}.", "green")
+                    self.log(f"Wake listener ready — say {word} or Hey Luna.", "green")
                     paused = False
                 sp = self.cfg.get("speech")
+                sp = dict(sp, hotwords="Hey Luna, " + (sp.get("hotwords") or ""))
                 voice_generation = self.voice_cancel
                 began = time.monotonic()
                 try:
@@ -947,6 +1102,22 @@ class UltronCore:
                 if self.speaker.heard_self(text):
                     diagnostic("Wake: ignored my own voice coming back through the microphone.")
                     continue
+                luna_cmd = ultron_wake.luna_command(text)
+                if luna_cmd is not None:
+                    self.log("Wake word detected: Hey Luna", "green")
+                    if luna_cmd:
+                        self._log_voice(text)
+                        self._voice_timing = {"heard": heard, "stt": stt}
+                        self.send_chat(luna_cmd,luna=True)
+                    else:
+                        if self.cfg.get("voice","enabled",True):
+                            self.speaker.say("Hi! I'm listening.",luna=True)
+                            while self.speaker.is_busy() and not stop.wait(.05):
+                                pass
+                            stop.wait(guard)
+                        if not stop.is_set() and voice_generation is self.voice_cancel:
+                            self.voice_command(luna=True)
+                    continue
                 found = ultron_wake.find(text, word, variants=bool(sp.get("wake_variants", True)))
                 if not found:
                     diagnostic(f"Wake: speech heard, but the name '{word}' was not recognized.")
@@ -960,7 +1131,7 @@ class UltronCore:
                         continue
                 self.log(f"Wake word detected: {word}", "green")
                 if cmd:
-                    self.log(f"🗣️  “{text}”", "white")
+                    self._log_voice(text)
                     self._voice_timing = {"heard": heard, "stt": stt}
                     self.send_chat(cmd)
                 else:
@@ -972,7 +1143,7 @@ class UltronCore:
 
         self.wake_thread = threading.Thread(target=loop, daemon=True, name="Wake")
         self.wake_thread.start()
-        self.log(f"👂 Wake word on — say “{word}, …”", "green")
+        self.log(f"👂 Wake word on — say “{word}” or “Hey Luna”", "green")
 
     # ══════════════════════════════════════════════════════════
     #  Numbered quick actions
@@ -1451,6 +1622,12 @@ def main():
             window.events.closed += lambda: (ui.bar.stop(), ui.bar.window.destroy())
     except Exception as problem:
         print(f"Floating bar unavailable: {problem}")
+    if os.name == "nt" and os.environ.get("ULTRON_PET", "1") != "0":
+        try:
+            import ultron_luna
+            ultron_luna.start(core)
+        except OSError as problem:
+            print(f"Desktop pet unavailable: {problem}")
     webview.start(debug=bool(os.environ.get("ULTRON_DEBUG")))
     core.shutdown()
     os._exit(0)
